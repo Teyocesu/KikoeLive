@@ -36,5 +36,15 @@ if ($cuda) {
 } else {
     Write-Host 'CUDA toolkit not found: build without the cuda feature (CPU only).'
 }
+
+# Workaround for whisper-rs-sys 0.15 + cmake-rs on Windows MSVC:
+# In cargo --release, cmake-rs replaces CMAKE_{C,CXX}_FLAGS_RELEASE with cc-rs
+# defaults (-nologo -MD -Brepro -W0), stripping /O2 /Ob2 /DNDEBUG and compiling
+# ggml-cpu unoptimized (~230 s/utterance instead of ~11-12 s on Ryzen 7 7735HS).
+# Enabling GGML_LLAMAFILE also turns on AVX2/FMA tiled sgemm kernels for CPU.
+if (-not $env:CMAKE_C_FLAGS_RELEASE)   { $env:CMAKE_C_FLAGS_RELEASE   = '/MD /O2 /Ob2 /DNDEBUG' }
+if (-not $env:CMAKE_CXX_FLAGS_RELEASE) { $env:CMAKE_CXX_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG /utf-8' }
+if (-not $env:GGML_LLAMAFILE)          { $env:GGML_LLAMAFILE          = 'ON' }
+
 Write-Host "MSVC/CMake: $vs"
 $ErrorActionPreference = $__kikoePrevEap
