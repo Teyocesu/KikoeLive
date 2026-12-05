@@ -279,3 +279,15 @@ say nothing about the 8 GiB M1 (not measured).
 | Windows compiled | **PASS** | |
 | Windows physically validated | **PASS** for the items above (this PC is the RTX 4050 target) | §4–6 |
 | Signed installer | **NOT TESTED** (out of scope; NSIS bundling not run) | |
+
+## 10. Follow-up round (2026-12-05, Windows target) — [run] + [test]
+* **Windows Whisper CPU `/O2` root cause & fix (`scripts/dev-env.ps1`, `.github/workflows/ci.yml`):**
+  * Confirmed via MSBuild `.tlog` / `CMakeCache.txt` that `whisper-rs-sys 0.15` + `cmake-rs` wiped `/O2 /Ob2 /DNDEBUG` from `CMAKE_{C,CXX}_FLAGS_RELEASE` in `cargo build --release`, compiling `ggml-cpu` at `-O0` with `GGML_LLAMAFILE=OFF`.
+  * Restoring `/MD /O2 /Ob2 /DNDEBUG` + `GGML_LLAMAFILE=ON` reduced `large-v3-turbo-q5_0` CPU-only transcription on real Japanese TTS (`f1513`, 6.5 s, 8 threads) from **230.5 s → 13.3 s** (CER **0.029**, 1/35; **17.3×** speedup) [run]. Thread sweep on 4 s clip: 4t = 16.6 s, 8t = 12.4 s, 12t = 11.0 s. Verified `/O2 /Ob2 /D NDEBUG /D GGML_USE_LLAMAFILE /D GGML_AVX2` in both CPU-only and CUDA release `.tlog`s [static].
+  * Note: `large-v3-turbo`'s 32-layer encoder remains ~2× slower than real time on laptop CPU alone; GPU is still recommended for live use.
+* **Spanish translation quality (`crates/kikoe-core/src/translate.rs`) — [run] + [test]:**
+  * Reordering the Spanish-only few-shot turns so the final turn is declarative (`Ayer me dormí un poco.`) instead of `"¡Uy!"` eliminated recency-bias bleed of `"¡"` / `"¡Uy!"` into neutral lines, plus a unit-tested sanitizer guard strips stray unpaired leading `¡`/`¿`.
+  * **ja→en** (prompt unchanged): conversational chrF **70.9** (4/88 major errors unchanged), FLEURS chrF **53.0** — 0 regressions [run].
+  * **ja→es**: conversational chrF **57.2 → 57.7**, major errors **6/48 → 3/48** (fixed `c04`, `c13`, `c28`; remaining: `c26`, `c34`, `c35`), FLEURS chrF **42.7** (5/40 major errors unchanged; `f1583` now translates directly in 827 ms without `"¡Uy!"` echo or assisted retry). Total Spanish major errors **11/88 → 8/88 (9.1 %)**; unpaired leading `¡` **5/88 → 0/88** [run] + implementer review.
+  * Rejected experiment (not kept): rewriting the system prompt into Spanish regressed chrF (`55.7` / `42.6`) and introduced `c13` (EN) and `f1556` (ES) regressions.
+* **Tests:** `cargo test -p kikoe-core -p kikoe-eval` — 48/48 pass [test]; `app` `npm run build` (`tsc --noEmit && vite build`) — pass [test].

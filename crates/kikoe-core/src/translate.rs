@@ -71,17 +71,33 @@ Output only the {target} subtitle on a single line."
 
 /// (Japanese user turn, English answer, Spanish answer). Deliberately different
 /// from every line in eval/corpus so the evaluation is not contaminated.
-const EXAMPLES: [(&str, &str, &str); 5] = [
-    ("Line: 今日はマイクラやるぺこ！", "We're playing Minecraft today, peko!", "¡Hoy jugamos Minecraft, peko!"),
-    (
-        "Context:\nこのボス、強くない？\nLine: いや、そんなの聞いてないって。",
-        "No way, nobody told me about that.",
-        "No, nadie me dijo nada de eso.",
-    ),
-    ("Line: え、誰も来てないの？", "Wait, nobody's here?", "¿Eh, no vino nadie?"),
-    ("Line: 昨日ちょっと寝坊しちゃった。", "I overslept a little yesterday.", "Ayer me dormí un poco."),
-    ("Line: うわっ！", "Whoa!", "¡Uy!"),
+/// (Japanese user turn, English answer, Spanish answer). Deliberately different
+/// from every line in eval/corpus so the evaluation is not contaminated.
+const EXAMPLES_EN: [(&str, &str); 5] = [
+    ("Line: 今日はマイクラやるぺこ！", "We're playing Minecraft today, peko!"),
+    ("Context:\nこのボス、強くない？\nLine: いや、そんなの聞いてないって。", "No way, nobody told me about that."),
+    ("Line: え、誰も来てないの？", "Wait, nobody's here?"),
+    ("Line: 昨日ちょっと寝坊しちゃった。", "I overslept a little yesterday."),
+    ("Line: うわっ！", "Whoa!"),
 ];
+
+/// Spanish places the short exclamation before the calm declarative turn so the
+/// 4B model does not suffer recency-bias bleed of leading "¡" or "¡Uy!" into
+/// neutral lines (measured in EVIDENCE.md §2.2 / §2.4).
+const EXAMPLES_ES: [(&str, &str); 5] = [
+    ("Line: 今日はマイクラやるぺこ！", "¡Hoy jugamos Minecraft, peko!"),
+    ("Context:\nこのボス、強くない？\nLine: いや、そんなの聞いてないって。", "No, nadie me dijo nada de eso."),
+    ("Line: え、誰も来てないの？", "¿Eh, no vino nadie?"),
+    ("Line: うわっ！", "¡Uy!"),
+    ("Line: 昨日ちょっと寝坊しちゃった。", "Ayer me dormí un poco."),
+];
+
+fn examples_for(lang: TargetLanguage) -> &'static [(&'static str, &'static str)] {
+    match lang {
+        TargetLanguage::En => &EXAMPLES_EN,
+        TargetLanguage::Es => &EXAMPLES_ES,
+    }
+}
 
 pub fn user_message(context: &[String], line: &str) -> String {
     let mut s = String::new();
@@ -126,10 +142,7 @@ fn chatml(system: String, turns: Vec<(String, String)>, user: String, line: &str
 pub fn render_prompt(style: PromptStyle, lang: TargetLanguage, context: &[String], line: &str) -> RenderedPrompt {
     match style {
         PromptStyle::ChatMlNoThink => {
-            let turns = EXAMPLES
-                .iter()
-                .map(|(u, en, es)| (u.to_string(), if lang == TargetLanguage::En { en } else { es }.to_string()))
-                .collect();
+            let turns = examples_for(lang).iter().map(|(u, a)| ((*u).to_string(), (*a).to_string())).collect();
             chatml(system_prompt(lang, false), turns, user_message(context, line), line)
         }
     }
@@ -139,9 +152,12 @@ pub fn render_prompt(style: PromptStyle, lang: TargetLanguage, context: &[String
 pub fn render_assisted_prompt(style: PromptStyle, lang: TargetLanguage, context: &[String], line: &str, draft: &str) -> RenderedPrompt {
     match style {
         PromptStyle::ChatMlNoThink => {
-            let turns = EXAMPLES
+            let turns = examples_for(lang)
                 .iter()
-                .map(|(u, en, es)| (format!("{u}\nEnglish draft: {en}"), if lang == TargetLanguage::En { en } else { es }.to_string()))
+                .map(|(u, a)| {
+                    let en = EXAMPLES_EN.iter().find(|(eu, _)| eu == u).map(|(_, ea)| *ea).unwrap_or(a);
+                    (format!("{u}\nEnglish draft: {en}"), (*a).to_string())
+                })
                 .collect();
             chatml(system_prompt(lang, true), turns, format!("{}\nEnglish draft: {draft}", user_message(context, line)), line)
         }
@@ -223,7 +239,15 @@ pub fn sanitize_output(raw: &str) -> Result<String, SanitizeIssue> {
             line = line[o.len_utf8()..line.len() - c.len_utf8()].trim().to_string();
         }
     }
-    let line = line.trim().to_string();
+    let mut line = line.trim().to_string();
+    // Fix stray unpaired Spanish opening marks (e.g. "¡Pensé que podía ir.")
+    // observed in 4B model outputs without altering valid paired ¡...! / ¿...? spans.
+    if line.starts_with('¡') && !line.contains('!') {
+        line = line.trim_start_matches('¡').trim_start().to_string();
+    }
+    if line.starts_with('¿') && !line.contains('?') {
+        line = line.trim_start_matches('¿').trim_start().to_string();
+    }
     if line.is_empty() {
         return Err(SanitizeIssue::Empty);
     }
@@ -242,10 +266,11 @@ pub fn check_plausible(ja: &str, out: &str) -> Result<(), SanitizeIssue> {
     let src_chars = ja.chars().filter(|c| !c.is_whitespace()).count();
     let norm = |s: &str| s.trim().trim_end_matches(['.', '!', '?', '¡', '¿']).to_lowercase();
     // Short interjections legitimately share answers with examples ("Whoa!").
-    let echoed = src_chars >= 8 && EXAMPLES.iter().any(|(u, en, es)| {
-        let example_line = u.rsplit("Line: ").next().unwrap_or("");
-        example_line != ja && (norm(out) == norm(en) || norm(out) == norm(es))
-    });
+    let echoed = src_chars >= 8
+        && EXAMPLES_EN.iter().chain(EXAMPLES_ES.iter()).any(|(u, ans)| {
+            let example_line = u.rsplit("Line: ").next().unwrap_or("");
+            example_line != ja && norm(out) == norm(ans)
+        });
     if echoed {
         return Err(SanitizeIssue::ExampleEcho);
     }
@@ -312,6 +337,8 @@ mod tests {
         let es = render_prompt(PromptStyle::ChatMlNoThink, TargetLanguage::Es, &[], "待って");
         assert_ne!(es.prefix, a.prefix);
         assert!(es.prefix.contains("Latin American Spanish"));
+        // Spanish few-shot prefix ends on a calm declarative turn, not "¡Uy!"
+        assert!(!EXAMPLES_ES.last().unwrap().1.starts_with('¡'));
     }
 
     #[test]
@@ -334,6 +361,11 @@ English draft: Don't go"));
         assert_eq!(sanitize_output("Note: this is a greeting"), Err(SanitizeIssue::Commentary));
         assert_eq!(sanitize_output("   \n "), Err(SanitizeIssue::Empty));
         assert_eq!(sanitize_output("全然怖くないし"), Err(SanitizeIssue::UntranslatedJapanese));
+        // unpaired leading Spanish opening marks are stripped cleanly; paired ones stay intact
+        assert_eq!(sanitize_output("¡Pensé que podía ir.").unwrap(), "Pensé que podía ir.");
+        assert_eq!(sanitize_output("¿No sé por qué.").unwrap(), "No sé por qué.");
+        assert_eq!(sanitize_output("¡No te preocupes!").unwrap(), "¡No te preocupes!");
+        assert_eq!(sanitize_output("¿Quién dijo eso?").unwrap(), "¿Quién dijo eso?");
         // a single kanji name inside an English line is acceptable
         assert_eq!(sanitize_output("That's Pekora's (ぺこら) fault").unwrap(), "That's Pekora's (ぺこら) fault");
     }
