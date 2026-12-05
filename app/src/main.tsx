@@ -10,26 +10,31 @@ import "./styles.css";
 
 interface Line { seg: number; ja: string; text?: string; lang?: Lang; note?: string }
 interface Dl { state: string; downloaded: number; total: number; bps: number; error: string | null }
+type PanelTab = "overlay" | "models" | "diagnostics";
 
 function statusOf(phase: Phase, ps: PipelineState | null, detail: string | null): { label: string; tone: string; hint?: string } {
   switch (phase) {
     case "idle": return { label: "Idle", tone: "idle", hint: detail ?? undefined };
     case "loading": return { label: "Loading", tone: "busy", hint: detail ?? undefined };
     case "waiting_permission": return { label: "Waiting for permission", tone: "warn", hint: detail ?? undefined };
-    case "stopping": return { label: "Stopping…", tone: "busy" };
+    case "stopping": return { label: "Stopping", tone: "busy" };
     case "error": return { label: "Error", tone: "bad", hint: detail ?? undefined };
     case "running":
       switch (ps) {
         case "processing": return { label: "Processing", tone: "busy" };
-        case "falling_behind": return { label: "Falling behind", tone: "warn", hint: "Skipping old speech to catch up with the stream." };
-        case "recovering": return { label: "Recovering", tone: "warn", hint: "Restarting the translator…" };
-        case "failed": return { label: "Capture stopped", tone: "bad", hint: "Press Stop, then Start again." };
+        case "falling_behind": return { label: "Falling behind", tone: "warn", hint: "Skipping older audio to stay live." };
+        case "recovering": return { label: "Recovering", tone: "warn", hint: "Restarting translator process…" };
+        case "failed": return { label: "Capture stopped", tone: "bad", hint: "Stop and start again." };
         default: return { label: "Listening", tone: "ok" };
       }
   }
 }
 
-const KIND_LABEL: Record<ModelState["kind"], string> = { asr: "Speech recognition", vad: "Voice detection", translator: "Translation" };
+const KIND_LABEL: Record<ModelState["kind"], string> = {
+  asr: "Speech",
+  vad: "Voice activity",
+  translator: "Translation",
+};
 
 function App() {
   const [snap, setSnap] = useState<Snapshot | null>(null);
@@ -46,6 +51,8 @@ function App() {
   const [mt, setMt] = useState<string | null>(null);
   const [dls, setDls] = useState<Record<string, Dl>>({});
   const [notice, setNotice] = useState<string | null>(null);
+  const [tab, setTab] = useState<PanelTab>("overlay");
+  const initTabSet = useRef(false);
   const langRef = useRef<Lang>("en");
 
   const refresh = useCallback(async () => {
@@ -73,11 +80,11 @@ function App() {
           case "level": setLevel(e.in_speech ? Math.max(0.35, e.speech_prob) : e.speech_prob * 0.5); break;
           case "stats": setStats(e.stats); break;
           case "model_status":
-            setMt(e.status.status === "loading" ? `Loading translator for ${LANG_LABEL[e.lang]}…`
+            setMt(e.status.status === "loading" ? `Loading ${LANG_LABEL[e.lang]} translator…`
               : e.status.status === "failed" ? `Translator failed: ${e.status.message}` : null);
             break;
           case "transcript":
-            setLines((l) => [{ seg: e.seg_id, ja: e.ja }, ...l].slice(0, 5));
+            setLines((l) => [{ seg: e.seg_id, ja: e.ja }, ...l].slice(0, 8));
             break;
           case "translation":
             if (e.lang !== langRef.current) break; // never show a line under the wrong language
@@ -85,7 +92,7 @@ function App() {
             ackAfterPaint(e.seg_id, e.lang);
             break;
           case "translation_skipped":
-            setLines((l) => l.map((x) => (x.seg === e.seg_id && !x.text ? { ...x, note: "not translated (catching up)" } : x)));
+            setLines((l) => l.map((x) => (x.seg === e.seg_id && !x.text ? { ...x, note: "skipped" } : x)));
             break;
           case "error":
             if (!e.recoverable) setNotice(`${e.stage}: ${e.message}`);
@@ -107,6 +114,13 @@ function App() {
   }, [models, settings, lang, snap]);
   const missing = required.filter((m) => m.status !== "installed");
 
+  useEffect(() => {
+    if (!initTabSet.current && snap && settings) {
+      initTabSet.current = true;
+      if (missing.length > 0) setTab("models");
+    }
+  }, [snap, settings, missing.length]);
+
   const toggle = async () => {
     setNotice(null);
     try { running ? await api.stop() : await api.start(); } catch (e) { setNotice(String(e)); }
@@ -114,156 +128,465 @@ function App() {
   const chooseLang = async (l: Lang) => {
     if (l === lang) return;
     setLang(l); langRef.current = l;
-    setLines((ls) => ls.map((x) => (x.text && x.lang !== l ? { ...x, note: `switched to ${LANG_LABEL[l]}` } : x)));
+    setLines((ls) =>
+      ls
+        .filter((x) => x.text !== undefined) // drop in-flight untranslated lines from the previous language
+        .map((x) => (x.lang !== l ? { ...x, note: LANG_LABEL[l] } : x))
+    );
     try { await api.setLanguage(l); } catch (e) { setNotice(String(e)); }
   };
   const patch = async (p: Parameters<typeof api.updateSettings>[0]) => {
     try { setSettings(await api.updateSettings(p)); } catch (e) { setNotice(String(e)); }
   };
   const useExisting = async (m: ModelState) => {
-    const picked = await open({ multiple: false, directory: false, title: `Choose ${m.display_name}`, filters: [{ name: "Model", extensions: [m.id.startsWith("qwen") ? "gguf" : "bin"] }] });
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      title: `Choose ${m.display_name}`,
+      filters: [{ name: "Model", extensions: [m.id.startsWith("qwen") ? "gguf" : "bin"] }],
+    });
     if (typeof picked === "string") {
       try { await api.useExisting(m.id, picked); } catch (e) { setNotice(String(e)); }
     }
   };
 
-  if (!snap || !settings) return <div className="app"><p className="muted">Starting…</p></div>;
+  if (!snap || !settings) {
+    return <div className="window boot">Starting…</div>;
+  }
 
   const translatorFor = (l: Lang) => models.find((m) => m.id === snap.translator_for[l]);
+  const visibleModels = models.filter(
+    (m) => m.kind !== "translator" || required.some((r) => r.id === m.id) || m.status === "installed"
+  );
+
+  const [latest, ...history] = lines;
+  const opacityPct = Math.round(settings.overlay.opacity * 100);
+  const sizePct = Math.round(((settings.overlay.font_size - 16) / (60 - 16)) * 100);
 
   return (
-    <div className="app">
-      <header className="top">
-        <div className="brand"><span className="logo" aria-hidden>聞</span><div><h1>KikoeLive</h1><p className="muted">Japanese → {LANG_LABEL[lang]}</p></div></div>
-        <div className={`pill ${status.tone}`} role="status"><span className="dot" />{status.label}</div>
+    <div className="window">
+      {/* Header */}
+      <header className="topbar">
+        <div className="title">
+          <span className="mark" aria-hidden="true">聞</span>
+          <h1>KikoeLive</h1>
+        </div>
+        <div className={`state ${status.tone}`} role="status">
+          <span className="state-dot" aria-hidden="true" />
+          <span>{status.label}</span>
+        </div>
       </header>
 
-      {status.hint && <p className={`hint ${status.tone}`}>{status.hint}</p>}
-      {mt && <p className="hint busy">{mt}</p>}
-      {notice && <div className="banner bad" role="alert"><span>{notice}</span><button className="link" onClick={() => setNotice(null)}>Dismiss</button></div>}
-      {!snap.worker_found && <div className="banner bad">The translation worker (kikoe-mt) is missing next to the app. Reinstall KikoeLive.</div>}
+      {/* Operational Alerts (rendered only when active) */}
+      {(status.hint || mt || notice || !snap.worker_found) && (
+        <div className="alerts">
+          {status.hint && <p className={`alert ${status.tone}`}>{status.hint}</p>}
+          {mt && <p className="alert busy">{mt}</p>}
+          {!snap.worker_found && (
+            <p className="alert bad" role="alert">Missing translation worker (kikoe-mt).</p>
+          )}
+          {notice && (
+            <div className="alert bad alert-row" role="alert">
+              <span>{notice}</span>
+              <button type="button" className="text-btn" onClick={() => setNotice(null)}>Dismiss</button>
+            </div>
+          )}
+        </div>
+      )}
 
-      <section className="card">
-        <label className="label">Subtitles in</label>
-        <div className="seg" role="radiogroup" aria-label="Subtitle language">
-          {(["en", "es"] as Lang[]).map((l) => (
-            <button key={l} role="radio" aria-checked={lang === l} className={lang === l ? "on" : ""} onClick={() => void chooseLang(l)}>
-              {LANG_LABEL[l]}
-            </button>
-          ))}
+      {/* Controls Zone */}
+      <section className="controls" aria-label="Controls">
+        <div className="action-row">
+          <div className="lang-group" role="radiogroup" aria-label="Subtitle language">
+            {(["en", "es"] as Lang[]).map((l) => (
+              <button
+                key={l}
+                type="button"
+                role="radio"
+                aria-checked={lang === l}
+                className={lang === l ? "lang-btn is-selected" : "lang-btn"}
+                onClick={() => void chooseLang(l)}
+              >
+                {LANG_LABEL[l]}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            className={`run-btn ${running ? "is-running" : ""}`}
+            disabled={busy || (!running && missing.length > 0)}
+            onClick={() => void toggle()}
+          >
+            {running ? (
+              <>
+                <span className="glyph-stop" aria-hidden="true" />
+                <span>Stop</span>
+              </>
+            ) : busy ? (
+              <span>…</span>
+            ) : (
+              <>
+                <svg className="glyph-play" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+                  <path d="M2.5 1.8L10.2 6L2.5 10.2V1.8Z" />
+                </svg>
+                <span>Start</span>
+              </>
+            )}
+          </button>
         </div>
 
-        <label className="label" htmlFor="src">Audio source</label>
-        <div className="row">
-          <select id="src" disabled={running || busy} value={settings.source_id ?? ""} onChange={(e) => void patch({ source_id: e.target.value || null })}>
-            <option value="">System default output{sources.find((s) => s.is_default) ? ` (${sources.find((s) => s.is_default)!.label})` : ""}</option>
-            {sources.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
-          </select>
-          <button className="icon" title="Refresh devices" disabled={running} onClick={() => api.sources().then(setSources).catch((e) => setNotice(String(e)))}>↻</button>
+        {!running && missing.length > 0 && (
+          <div className="missing-row">
+            <span>{missing.length} required {missing.length === 1 ? "model" : "models"} missing</span>
+            <button type="button" className="text-btn" onClick={() => setTab("models")}>Install</button>
+          </div>
+        )}
+
+        <div className="output-row">
+          <label className="field-label" htmlFor="src">Output</label>
+          <div className="output-control">
+            <select
+              id="src"
+              disabled={running || busy}
+              value={settings.source_id ?? ""}
+              onChange={(e) => void patch({ source_id: e.target.value || null })}
+            >
+              <option value="">
+                Default{sources.find((s) => s.is_default) ? ` — ${sources.find((s) => s.is_default)!.label}` : ""}
+              </option>
+              {sources.map((s) => (
+                <option key={s.id} value={s.id}>{s.label}</option>
+              ))}
+            </select>
+            <div
+              className="level-rail"
+              role="meter"
+              aria-label="Speech activity"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round((running ? level : 0) * 100)}
+            >
+              <div className="level-fill" style={{ width: `${Math.round((running ? level : 0) * 100)}%` }} />
+            </div>
+          </div>
+          <button
+            type="button"
+            className="refresh-btn"
+            title="Refresh output devices"
+            aria-label="Refresh output devices"
+            disabled={running}
+            onClick={() => api.sources().then(setSources).catch((e) => setNotice(String(e)))}
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M13.2 8a5.2 5.2 0 1 1-1.3-3.5" />
+              <path d="M13.2 3.3v2.5h-2.5" />
+            </svg>
+          </button>
         </div>
-        <div className="meter" aria-label="Speech activity"><div style={{ width: `${Math.round((running ? level : 0) * 100)}%` }} /></div>
-        <p className="tiny muted">KikoeLive listens only to what your computer is playing — never the microphone.</p>
-
-        <button className={`primary ${running ? "stop" : ""}`} disabled={busy || (!running && missing.length > 0)} onClick={() => void toggle()}>
-          {running ? "■ Stop" : busy ? "…" : "▶ Start"}
-        </button>
-        {!running && missing.length > 0 && <p className="tiny warn-text">Install the models below to start.</p>}
-
-        <label className="switch"><input type="checkbox" checked={settings.show_japanese} onChange={(e) => void patch({ show_japanese: e.target.checked })} /> Show original Japanese</label>
       </section>
 
-      <section className="card">
-        <h2>Live preview</h2>
-        {lines.length === 0 ? <p className="muted">Subtitles will appear here and in the floating overlay.</p> : (
-          <ul className="lines">
-            {lines.map((l) => (
-              <li key={l.seg}>
-                {settings.show_japanese && <div className="ja" lang="ja">{l.ja}</div>}
-                <div className={`tr ${l.note ? "dim" : ""}`}>{l.text ?? <span className="muted">{l.note ?? "translating…"}</span>}
-                  {l.text && l.note && <span className="tag">{l.note}</span>}</div>
-              </li>
-            ))}
-          </ul>
+      {/* Main Stage: Focal Live Subtitle + Quiet Chronological History */}
+      <section className="stream" aria-label="Subtitles">
+        <div className="stream-bar">
+          <span className="section-title">Japanese → {LANG_LABEL[lang]}</span>
+          <label className="check-control">
+            <input
+              type="checkbox"
+              checked={settings.show_japanese}
+              onChange={(e) => void patch({ show_japanese: e.target.checked })}
+            />
+            <span className="check-box" aria-hidden="true">
+              <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M2.5 6.2L5 8.6L9.5 3.4" />
+              </svg>
+            </span>
+            <span>Original Japanese</span>
+          </label>
+        </div>
+
+        {!latest ? (
+          <div className="empty-wrap">
+            <p className="empty-state">{running ? "Listening for Japanese speech…" : "Idle"}</p>
+          </div>
+        ) : (
+          <>
+            {/* Active Current Utterance */}
+            <div className="stage-current" key={`cur-${latest.seg}-${latest.lang ?? "p"}`}>
+              {settings.show_japanese && <div className="cur-ja" lang="ja">{latest.ja}</div>}
+              <div className={`cur-tr ${latest.note ? "stale" : ""}`}>
+                {latest.text ?? <span className="pending">{latest.note ?? "Translating…"}</span>}
+                {latest.text && latest.note && <span className="stale-note">→ {latest.note}</span>}
+              </div>
+            </div>
+
+            {/* Quiet Scrollable History */}
+            <div className="history-wrap">
+              {history.length > 0 && (
+                <ol className="history-list">
+                  {history.map((l) => (
+                    <li key={l.seg}>
+                      <div className="hist-copy">
+                        {settings.show_japanese && <div className="hist-ja" lang="ja">{l.ja}</div>}
+                        <div className={`hist-tr ${l.note ? "stale" : ""}`}>
+                          {l.text ?? <span className="pending">{l.note ?? "…"}</span>}
+                          {l.text && l.note && <span className="stale-note">→ {l.note}</span>}
+                        </div>
+                      </div>
+                      <span className="hist-idx">#{String(l.seg).padStart(2, "0")}</span>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </div>
+          </>
         )}
       </section>
 
-      <section className="card">
-        <h2>Overlay</h2>
-        <label className="switch"><input type="checkbox" checked={settings.overlay.visible} onChange={(e) => void patch({ overlay: { ...settings.overlay, visible: e.target.checked } })} /> Show floating subtitles</label>
-        <div className="grid2">
-          <label className="label">Background <input type="range" min={0} max={1} step={0.05} value={settings.overlay.opacity} onChange={(e) => void patch({ overlay: { ...settings.overlay, opacity: Number(e.target.value) } })} /></label>
-          <label className="label">Text size <input type="range" min={16} max={60} step={1} value={settings.overlay.font_size} onChange={(e) => void patch({ overlay: { ...settings.overlay, font_size: Number(e.target.value) } })} /></label>
-        </div>
-        <button className="secondary" onClick={() => void api.resetOverlay().catch((e) => setNotice(String(e)))}>Reset overlay position</button>
-        <p className="tiny muted">Drag the overlay anywhere; drag its corner to resize.</p>
-      </section>
+      {/* Bottom Configuration Area */}
+      <section className="settings" aria-label="Settings">
+        <nav className="tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "overlay"}
+            className={tab === "overlay" ? "tab is-active" : "tab"}
+            onClick={() => setTab("overlay")}
+          >
+            Overlay
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "models"}
+            className={tab === "models" ? "tab is-active" : "tab"}
+            onClick={() => setTab("models")}
+          >
+            Models{missing.length > 0 ? ` (${missing.length})` : ""}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "diagnostics"}
+            className={tab === "diagnostics" ? "tab is-active" : "tab"}
+            onClick={() => setTab("diagnostics")}
+          >
+            Diagnostics
+          </button>
+        </nav>
 
-      <section className="card">
-        <h2>Language packs & models</h2>
-        <ul className="packs">
-          {(["en", "es"] as Lang[]).map((l) => {
-            const t = translatorFor(l);
-            return <li key={l}><strong>{LANG_LABEL[l]}</strong> <span className={t?.status === "installed" ? "ok-text" : "warn-text"}>{t ? (t.status === "installed" ? `ready · ${t.display_name}` : `needs ${t.display_name}`) : "unavailable"}</span></li>;
-          })}
-        </ul>
-        <ul className="models">
-          {models.filter((m) => m.kind !== "translator" || required.some((r) => r.id === m.id) || m.status === "installed").map((m) => {
-            const dl = dls[m.id];
-            const active = dl && (dl.state === "running" || dl.state === "verifying");
-            const needed = required.some((r) => r.id === m.id);
-            return (
-              <li key={m.id} className={needed ? "needed" : ""}>
-                <div className="mrow">
-                  <div>
-                    <div className="mname">{m.display_name}{needed && <span className="tag">required</span>}</div>
-                    <div className="tiny muted">{KIND_LABEL[m.kind]} · {formatBytes(m.size_bytes)} · {m.license}</div>
-                  </div>
-                  <div className="mstatus">
-                    {m.status === "installed" && !active && <span className="ok-text">✓ Ready{m.external ? " (existing file)" : ""}</span>}
-                    {m.status === "needs_verification" && !active && <span className="muted">checking…</span>}
-                    {(m.status === "missing" || m.status === "invalid") && !active && (
-                      <>
-                        <button className="secondary small" onClick={() => void api.download(m.id).catch((e) => setNotice(String(e)))}>Download {formatBytes(m.size_bytes)}</button>
-                        <button className="link" onClick={() => void useExisting(m)}>Use existing file…</button>
-                      </>
+        {tab === "overlay" && (
+          <div className="tab-panel" role="tabpanel">
+            <div className="prop-row">
+              <label htmlFor="ov-vis">Floating subtitles</label>
+              <label className="switch">
+                <input
+                  id="ov-vis"
+                  type="checkbox"
+                  checked={settings.overlay.visible}
+                  onChange={(e) => void patch({ overlay: { ...settings.overlay, visible: e.target.checked } })}
+                />
+                <span className="switch-track" />
+              </label>
+            </div>
+
+            <div className="prop-row">
+              <label htmlFor="ov-op">Opacity</label>
+              <div className="range-wrap">
+                <input
+                  id="ov-op"
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={settings.overlay.opacity}
+                  style={{ "--pct": `${opacityPct}%` } as React.CSSProperties}
+                  onChange={(e) => void patch({ overlay: { ...settings.overlay, opacity: Number(e.target.value) } })}
+                />
+                <span className="mono">{opacityPct}%</span>
+              </div>
+            </div>
+
+            <div className="prop-row">
+              <label htmlFor="ov-sz">Text size</label>
+              <div className="range-wrap">
+                <input
+                  id="ov-sz"
+                  type="range"
+                  min={16}
+                  max={60}
+                  step={1}
+                  value={settings.overlay.font_size}
+                  style={{ "--pct": `${sizePct}%` } as React.CSSProperties}
+                  onChange={(e) => void patch({ overlay: { ...settings.overlay, font_size: Number(e.target.value) } })}
+                />
+                <span className="mono">{settings.overlay.font_size} px</span>
+              </div>
+            </div>
+
+            <div className="prop-row">
+              <span>Window placement</span>
+              <button
+                type="button"
+                className="flat-btn"
+                onClick={() => void api.resetOverlay().catch((e) => setNotice(String(e)))}
+              >
+                Reset position
+              </button>
+            </div>
+          </div>
+        )}
+
+        {tab === "models" && (
+          <div className="tab-panel" role="tabpanel">
+            <div className="lang-packs-line">
+              {(["en", "es"] as Lang[]).map((l) => {
+                const t = translatorFor(l);
+                const ready = t?.status === "installed";
+                return (
+                  <span key={l} className="pack-entry">
+                    <span>{LANG_LABEL[l]}</span>
+                    <span className={ready ? "ready-text" : "warn-text"}>
+                      {t ? (ready ? "Ready" : "Missing") : "Unavailable"}
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
+
+            <ul className="model-list">
+              {visibleModels.map((m) => {
+                const dl = dls[m.id];
+                const active = dl && (dl.state === "running" || dl.state === "verifying");
+                return (
+                  <li key={m.id} className="model-row">
+                    <div className="model-main">
+                      <div className="model-meta">
+                        <span className="model-name">{m.display_name}</span>
+                        <span className="model-sub">
+                          {KIND_LABEL[m.kind]} · {formatBytes(m.size_bytes)} · {m.license}
+                        </span>
+                      </div>
+                      <div className="model-ctrl">
+                        {m.status === "installed" && !active && (
+                          <span className="ready-text">Ready{m.external ? " (disk)" : ""}</span>
+                        )}
+                        {m.status === "needs_verification" && !active && <span className="dim-text">Verifying</span>}
+                        {(m.status === "missing" || m.status === "invalid") && !active && (
+                          <div className="model-btns">
+                            <button
+                              type="button"
+                              className="flat-btn"
+                              onClick={() => void api.download(m.id).catch((e) => setNotice(String(e)))}
+                            >
+                              Download
+                            </button>
+                            <button type="button" className="text-btn" onClick={() => void useExisting(m)}>
+                              File…
+                            </button>
+                          </div>
+                        )}
+                        {active && (
+                          <button type="button" className="text-btn" onClick={() => void api.cancelDownload(m.id)}>
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {active && (
+                      <div className="dl-progress">
+                        <div className="dl-track">
+                          <div className="dl-bar" style={{ width: `${(100 * dl.downloaded) / Math.max(1, dl.total)}%` }} />
+                        </div>
+                        <span className="mono dim-text">
+                          {dl.state === "verifying"
+                            ? "SHA-256…"
+                            : `${formatBytes(dl.downloaded)} / ${formatBytes(dl.total)} · ${formatBytes(dl.bps)}/s`}
+                        </span>
+                      </div>
                     )}
-                    {active && <button className="link" onClick={() => void api.cancelDownload(m.id)}>Cancel</button>}
+                    {dl?.state === "failed" && <p className="err-line">{dl.error}</p>}
+                    {m.status === "invalid" && <p className="err-line">{m.detail}</p>}
+                  </li>
+                );
+              })}
+            </ul>
+            <p className="dir-line" title={snap.models_dir}>{snap.models_dir}</p>
+          </div>
+        )}
+
+        {tab === "diagnostics" && (
+          <div className="tab-panel" role="tabpanel">
+            <div className="diag-top">
+              <span className="mono">
+                Whisper · {settings.use_gpu ? snap.gpu_backend.toUpperCase() : "CPU"} · v{snap.version}
+              </span>
+              <label className={`diag-gpu ${running ? "is-disabled" : ""}`}>
+                <span>GPU</span>
+                <span className={`switch ${running ? "is-disabled" : ""}`}>
+                  <input
+                    id="gpu-chk"
+                    type="checkbox"
+                    disabled={running}
+                    checked={settings.use_gpu}
+                    onChange={(e) => void patch({ use_gpu: e.target.checked })}
+                  />
+                  <span className="switch-track" />
+                </span>
+              </label>
+            </div>
+
+            {stats ? (
+              <dl className="ledger">
+                {(["en", "es"] as Lang[]).map((l) => (
+                  <div className="ledger-cell" key={l}>
+                    <dt>{LANG_LABEL[l]}</dt>
+                    <dd className="mono">
+                      {fmt(stats.latency[l].speech_end_to_subtitle_ms.median)}
+                      <span className="dim-text"> p95 {fmt(stats.latency[l].speech_end_to_subtitle_ms.p95)}</span>
+                    </dd>
                   </div>
+                ))}
+                <div className="ledger-cell">
+                  <dt>ASR</dt>
+                  <dd className="mono">
+                    {fmt(stats.latency.asr_ms.median)}
+                    <span className="dim-text"> · q {stats.asr_queue_len}</span>
+                  </dd>
                 </div>
-                {active && <div className="bar"><div style={{ width: `${(100 * dl.downloaded) / Math.max(1, dl.total)}%` }} /><span className="tiny">{dl.state === "verifying" ? "Verifying" : `${formatBytes(dl.downloaded)} / ${formatBytes(dl.total)} · ${formatBytes(dl.bps)}/s`}</span></div>}
-                {dl?.state === "failed" && <div className="tiny bad-text">{dl.error}</div>}
-                {m.status === "invalid" && <div className="tiny bad-text">{m.detail}</div>}
-              </li>
-            );
-          })}
-        </ul>
-        <p className="tiny muted">Models are stored in {snap.models_dir} and verified with SHA-256. Nothing is downloaded unless you press Download.</p>
+                <div className="ledger-cell">
+                  <dt>Dropped / filtered</dt>
+                  <dd className="mono">
+                    {stats.dropped_asr_queue + stats.dropped_asr_stale} / {stats.filtered}
+                    <span className="dim-text"> · sk {stats.dropped_mt_queue + stats.skipped_mt_stale}</span>
+                  </dd>
+                </div>
+                <div className="ledger-cell">
+                  <dt>Translator</dt>
+                  <dd className="mono">
+                    {stats.translation_failures} err · {stats.translator_restarts} rst
+                  </dd>
+                </div>
+                <div className="ledger-cell">
+                  <dt>Capture</dt>
+                  <dd className="mono">
+                    {stats.capture.packets} pkts · {stats.capture.dropped_packets} drop
+                  </dd>
+                </div>
+              </dl>
+            ) : (
+              <p className="dim-text diag-idle">No measurements yet.</p>
+            )}
+          </div>
+        )}
       </section>
-
-      <details className="card diag">
-        <summary>Diagnostics</summary>
-        <p className="tiny">Engine: Whisper on {settings.use_gpu ? snap.gpu_backend.toUpperCase() : "CPU"} · app v{snap.version}</p>
-        <label className="switch tiny"><input type="checkbox" disabled={running} checked={settings.use_gpu} onChange={(e) => void patch({ use_gpu: e.target.checked })} /> Use GPU acceleration</label>
-        {stats ? (
-          <table className="tiny"><tbody>
-            {(["en", "es"] as Lang[]).map((l) => (
-              <tr key={l}><td>{LANG_LABEL[l]}</td><td>speech end → subtitle {fmt(stats.latency[l].speech_end_to_subtitle_ms.median)} (p95 {fmt(stats.latency[l].speech_end_to_subtitle_ms.p95)})</td></tr>
-            ))}
-            <tr><td>ASR</td><td>median {fmt(stats.latency.asr_ms.median)} · queue {stats.asr_queue_len}</td></tr>
-            <tr><td>Dropped</td><td>{stats.dropped_asr_queue + stats.dropped_asr_stale} segments · {stats.dropped_mt_queue + stats.skipped_mt_stale} untranslated · filtered {stats.filtered}</td></tr>
-            <tr><td>Translator</td><td>failures {stats.translation_failures} · restarts {stats.translator_restarts}</td></tr>
-            <tr><td>Capture</td><td>{stats.capture.packets} packets · dropped {stats.capture.dropped_packets} · reopened {stats.capture.reopen_count}</td></tr>
-          </tbody></table>
-        ) : <p className="tiny muted">Start KikoeLive to see live measurements.</p>}
-      </details>
-
-      <footer className="tiny muted">Everything runs on this computer. No audio or text leaves it, and nothing is saved.</footer>
     </div>
   );
 }
 
 function fmt(ms: number) {
-  return ms ? `${(ms / 1000).toFixed(2)} s` : "–";
+  return ms ? `${(ms / 1000).toFixed(2)}s` : "—";
 }
 
 createRoot(document.getElementById("root")!).render(<StrictMode><App /></StrictMode>);

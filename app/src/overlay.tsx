@@ -1,7 +1,10 @@
 import { StrictMode, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ackAfterPaint, api, LANG_LABEL, onApp, onPipeline, type Lang, type Settings } from "./api";
+import {
+  ackAfterPaint, api, isTauriRuntime, LANG_LABEL, onApp, onPipeline,
+  type Lang, type Settings,
+} from "./api";
 import "./overlay.css";
 
 // Two-line subtitle: the newest Japanese line, and the newest translation in the
@@ -51,23 +54,56 @@ function Overlay() {
   if (!settings) return null;
   const o = settings.overlay;
   const stale = tr !== null && tr.lang !== lang;
-  const win = getCurrentWindow();
+  const win = isTauriRuntime() ? getCurrentWindow() : null;
 
   return (
     <div
       className={`panel ${faded ? "faded" : ""}`}
-      style={{ background: `rgba(12, 14, 24, ${o.opacity})`, fontSize: `${o.font_size}px` }}
-      onMouseDown={(e) => { if (e.button === 0 && (e.target as HTMLElement).dataset.nodrag === undefined) void win.startDragging(); }}
+      style={{
+        background: `rgba(14, 15, 18, ${o.opacity})`,
+        fontSize: `${o.font_size}px`,
+      }}
+      onMouseDown={(e) => {
+        if (win && e.button === 0 && (e.target as HTMLElement).dataset.nodrag === undefined) {
+          void win.startDragging();
+        }
+      }}
     >
-      {settings.show_japanese && <div className="ja" lang="ja">{ja?.text ?? ""}</div>}
-      <div className={`tr ${stale ? "stale" : ""}`} lang={tr?.lang ?? lang}>
+      {settings.show_japanese && (
+        <div className="ja" lang="ja" key={ja ? `ja-${ja.seg}` : "ja-empty"}>
+          {ja?.text ?? ""}
+        </div>
+      )}
+      <div
+        className={`tr ${stale ? "stale" : ""}`}
+        lang={tr?.lang ?? lang}
+        key={tr ? `tr-${tr.seg}-${tr.lang}` : "tr-empty"}
+      >
         {tr?.text ?? (ja ? "" : <span className="idle">KikoeLive · {LANG_LABEL[lang]}</span>)}
         {stale && <span className="switching" data-nodrag>→ {LANG_LABEL[lang]}</span>}
       </div>
-      <button className="hide" data-nodrag title="Hide overlay (show it again from the main window)"
-        onClick={() => void api.updateSettings({ overlay: { ...o, visible: false } })}>×</button>
-      <div className="grip" data-nodrag title="Resize"
-        onMouseDown={(e) => { e.stopPropagation(); void win.startResizeDragging("SouthEast"); }} />
+
+      <button
+        className="hide"
+        data-nodrag
+        title="Hide overlay"
+        aria-label="Hide overlay"
+        onClick={() => void api.updateSettings({ overlay: { ...o, visible: false } })}
+      >
+        <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+          <path d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5" />
+        </svg>
+      </button>
+
+      <div
+        className="grip"
+        data-nodrag
+        title="Resize"
+        onMouseDown={(e) => {
+          e.stopPropagation();
+          if (win) void win.startResizeDragging("SouthEast");
+        }}
+      />
     </div>
   );
 }

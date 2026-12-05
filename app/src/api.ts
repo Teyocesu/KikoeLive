@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 // Typed bridge to the Rust backend. Every call here maps 1:1 to a command in
 // app/src-tauri/src/lib.rs; the backend validates all arguments again.
 import { invoke } from "@tauri-apps/api/core";
@@ -85,26 +86,79 @@ export type AppEvent =
   | { kind: "settings"; settings: Settings }
   | { kind: "language"; lang: Lang; epoch: number };
 
+export const isTauriRuntime = (): boolean =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+type DevPreviewMod = typeof import("./devPreview");
+let cachedPreview: Promise<DevPreviewMod> | null = null;
+
+function getPreview(): Promise<DevPreviewMod> | null {
+  if (import.meta.env.DEV && !isTauriRuntime()) {
+    cachedPreview ??= import("./devPreview");
+    return cachedPreview;
+  }
+  return null;
+}
+
 export const api = {
-  snapshot: () => invoke<Snapshot>("get_snapshot"),
-  sources: () => invoke<SourceInfo[]>("list_sources"),
-  setLanguage: (lang: Lang) => invoke<number>("set_language", { lang }),
-  updateSettings: (patch: Partial<{ show_japanese: boolean; source_id: string | null; use_gpu: boolean; asr_model: string; overlay: OverlaySettings }>) =>
-    invoke<Settings>("update_settings", { patch }),
-  resetOverlay: () => invoke<void>("reset_overlay_position"),
-  rendered: (segId: number, lang: Lang) => invoke<void>("subtitle_rendered", { segId, lang }),
-  download: (id: string) => invoke<void>("download_model", { id }),
-  cancelDownload: (id: string) => invoke<void>("cancel_download", { id }),
-  useExisting: (id: string, path: string) => invoke<void>("use_existing_model", { id, path }),
-  start: () => invoke<void>("start"),
-  stop: () => invoke<void>("stop"),
+  snapshot: async (): Promise<Snapshot> => {
+    const p = getPreview();
+    return p ? (await p).devPreviewApi.snapshot() : invoke<Snapshot>("get_snapshot");
+  },
+  sources: async (): Promise<SourceInfo[]> => {
+    const p = getPreview();
+    return p ? (await p).devPreviewApi.sources() : invoke<SourceInfo[]>("list_sources");
+  },
+  setLanguage: async (lang: Lang): Promise<number> => {
+    const p = getPreview();
+    return p ? (await p).devPreviewApi.setLanguage(lang) : invoke<number>("set_language", { lang });
+  },
+  updateSettings: async (patch: Partial<{ show_japanese: boolean; source_id: string | null; use_gpu: boolean; asr_model: string; overlay: OverlaySettings }>): Promise<Settings> => {
+    const p = getPreview();
+    return p ? (await p).devPreviewApi.updateSettings(patch) : invoke<Settings>("update_settings", { patch });
+  },
+  resetOverlay: async (): Promise<void> => {
+    const p = getPreview();
+    return p ? (await p).devPreviewApi.resetOverlay() : invoke<void>("reset_overlay_position");
+  },
+  rendered: async (segId: number, lang: Lang): Promise<void> => {
+    const p = getPreview();
+    return p ? (await p).devPreviewApi.rendered() : invoke<void>("subtitle_rendered", { segId, lang });
+  },
+  download: async (id: string): Promise<void> => {
+    const p = getPreview();
+    return p ? (await p).devPreviewApi.download() : invoke<void>("download_model", { id });
+  },
+  cancelDownload: async (id: string): Promise<void> => {
+    const p = getPreview();
+    return p ? (await p).devPreviewApi.cancelDownload() : invoke<void>("cancel_download", { id });
+  },
+  useExisting: async (id: string, path: string): Promise<void> => {
+    const p = getPreview();
+    return p ? (await p).devPreviewApi.useExisting() : invoke<void>("use_existing_model", { id, path });
+  },
+  start: async (): Promise<void> => {
+    const p = getPreview();
+    return p ? (await p).devPreviewApi.start() : invoke<void>("start");
+  },
+  stop: async (): Promise<void> => {
+    const p = getPreview();
+    return p ? (await p).devPreviewApi.stop() : invoke<void>("stop");
+  },
 };
 
-export const onPipeline = (f: (e: PipelineEvent) => void): Promise<UnlistenFn> =>
-  listen<PipelineEvent>("kikoe://pipeline", (e) => f(e.payload));
-export const onApp = (f: (e: AppEvent) => void): Promise<UnlistenFn> => listen<AppEvent>("kikoe://app", (e) => f(e.payload));
+export const onPipeline = async (f: (e: PipelineEvent) => void): Promise<UnlistenFn> => {
+  const p = getPreview();
+  return p ? (await p).devOnPipeline(f) : listen<PipelineEvent>("kikoe://pipeline", (e) => f(e.payload));
+};
+
+export const onApp = async (f: (e: AppEvent) => void): Promise<UnlistenFn> => {
+  const p = getPreview();
+  return p ? (await p).devOnApp(f) : listen<AppEvent>("kikoe://app", (e) => f(e.payload));
+};
 
 export const LANG_LABEL: Record<Lang, string> = { en: "English", es: "Español" };
+export const LANG_CODE: Record<Lang, string> = { en: "EN", es: "ES" };
 
 export function formatBytes(n: number): string {
   if (n >= 1e9) return `${(n / 1e9).toFixed(1)} GB`;
