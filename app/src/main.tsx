@@ -6,6 +6,7 @@ import {
   type AppEvent, type GlossaryScope, type Lang, type ModelState, type Phase, type PipelineEvent, type PipelineState,
   type PipelineStats, type Settings, type Snapshot, type SourceInfo,
 } from "./api";
+import { entryScope, removeGlossaryEntry, upsertGlossary } from "./glossary";
 import "./styles.css";
 
 interface Line { seg: number; ja: string; text?: string; lang?: Lang; note?: string }
@@ -147,20 +148,15 @@ function App() {
   const addGlossary = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settings) return;
-    const source = glossSrc.trim();
-    const target = glossDst.trim();
-    if (!source || !target) return;
-    const next = [
-      ...settings.glossary.filter((g) => !(g.source === source && (g.lang ?? "both") === glossScope)),
-      { source, target, lang: glossScope },
-    ].slice(0, 40);
+    const next = upsertGlossary(settings.glossary, glossSrc, glossDst, glossScope);
+    if (!next) return;
     setGlossSrc("");
     setGlossDst("");
     await patch({ glossary: next });
   };
   const removeGlossary = async (source: string, scope: GlossaryScope) => {
     if (!settings) return;
-    await patch({ glossary: settings.glossary.filter((g) => !(g.source === source && (g.lang ?? "both") === scope)) });
+    await patch({ glossary: removeGlossaryEntry(settings.glossary, source, scope) });
   };
   const useExisting = async (m: ModelState) => {
     const picked = await open({
@@ -529,7 +525,7 @@ function App() {
             ) : (
               <ul className="gloss-list">
                 {settings.glossary.map((g) => {
-                  const scope = g.lang ?? "both";
+                  const scope = entryScope(g);
                   return (
                     <li key={`${g.source}-${scope}`} className="gloss-row">
                       <span className="gloss-pair">

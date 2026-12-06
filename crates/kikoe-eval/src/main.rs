@@ -23,7 +23,7 @@ use kikoe_core::clock::PipelineClock;
 use kikoe_core::lang::{LanguageControl, TargetLanguage};
 use kikoe_core::pipeline::{AsrEngine, CancelFlags, Engines, PipelineConfig, PipelineEvent, PipelineHandle, TranslationEngine};
 use kikoe_core::segmenter::{EnergyVad, Vad};
-use kikoe_core::translate::{PromptStyle, Route, sanitize_output};
+use kikoe_core::translate::{GlossaryEntry, PromptStyle, Route, sanitize_output};
 use kikoe_core::worker::{WorkerConfig, WorkerModel, WorkerTranslator};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -149,24 +149,34 @@ fn md_escape(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', " ")
 }
 
+fn read_glossary(a: &Args) -> Result<Vec<GlossaryEntry>> {
+    let Some(path) = a.get("glossary") else {
+        return Ok(Vec::new());
+    };
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading glossary {path}"))?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).with_context(|| format!("parsing glossary {path}"))
+}
+
 // --------------------------------------------------------------------------- mt
 
 fn cmd_mt(a: &Args) -> Result<()> {
     let items = read_jsonl(a.req("corpus")?)?;
+    let glossary = read_glossary(a)?;
     let model = a.req("model")?;
     let mut w = worker(a, model)?;
     let never = AtomicBool::new(false);
     let use_context = !a.flag("no-context");
     let mut results = Vec::new();
     let mut md = format!(
-        "# MT evaluation\n\nmodel: `{model}`  \ncorpus: `{}`  \ncontext: {use_context}  \nspanish route: {:?}\n\n",
+        "# MT evaluation\n\nmodel: `{model}`  \ncorpus: `{}`  \ncontext: {use_context}  \nglossary entries: {}  \nspanish route: {:?}\n\n",
         a.req("corpus")?,
+        glossary.len(),
         route(a)
     );
     for lang in langs(a) {
         let t_load = Instant::now();
         let load = w.prepare(lang).map_err(|e| anyhow!(e))?;
-        let load_ms = load.unwrap_or(0).max(0) as f64;
+        let load_ms = load.unwrap_or(0) as f64;
         eprintln!("[{}] model ready ({} ms, worker backend {:?})", lang.code(), load_ms, w.backend());
         md.push_str(&format!("## ja-{}\n\n| id | Japanese | reference | output | chrF | ms |\n|---|---|---|---|---|---|\n", lang.code()));
         let mut chrf_sum = 0.0;
@@ -175,8 +185,17 @@ fn cmd_mt(a: &Args) -> Result<()> {
             let ctx: Vec<String> = if use_context { it.context.clone() } else { vec![] };
             let t0 = Instant::now();
             let flags = CancelFlags { stop: &never, switch: &never };
-            let out = kikoe_core::pipeline::translate_line(&mut w, PromptStyle::ChatMlNoThink, lang, route(a), &ctx, &it.ja, &flags)
-                .map_err(|e| anyhow!("{e:?}"))?;
+            let out = kikoe_core::pipeline::translate_line_with_glossary(
+                &mut w,
+                PromptStyle::ChatMlNoThink,
+                lang,
+                route(a),
+                &ctx,
+                &it.ja,
+                &glossary,
+                &flags,
+            )
+            .map_err(|e| anyhow!("{e:?}"))?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             times.push(ms);
             let (text, issue) = match sanitize_output(&out.raw).and_then(|t| kikoe_core::translate::check_plausible(&it.ja, &t).map(|_| t)) {
@@ -359,7 +378,8 @@ fn run_pipeline(
             log2.lock().unwrap().push(Logged { t_ms: t0.elapsed().as_secs_f64() * 1000.0, event: e });
         }
     });
-    let mut cfg = PipelineConfig { spanish_route: route(a), ..PipelineConfig::default() };
+    let glossary = read_glossary(a)?;
+    let mut cfg = PipelineConfig { spanish_route: route(a), glossary, ..PipelineConfig::default() };
     if a.flag("no-drop") {
         cfg.drop_stale = false;
         cfg.asr_queue = 1024;

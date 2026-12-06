@@ -4,6 +4,7 @@
 //! 1. nonverbal / bracketed annotations Whisper invents for music or noise,
 //! 2. canned "closing" phrases Whisper hallucinates on silence or BGM,
 //! 3. decoding loops (the same unit repeated many times).
+//!
 //! Each rule here is conservative: a phrase a streamer could really say is only
 //! dropped when the acoustic evidence is weak as well.
 
