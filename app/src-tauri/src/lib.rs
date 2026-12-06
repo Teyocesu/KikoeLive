@@ -20,10 +20,13 @@ use kikoe_core::clock::PipelineClock;
 use kikoe_core::lang::{LanguageControl, TargetLanguage};
 use kikoe_core::models::{DEFAULT_VAD_ID, ModelKind, default_translator};
 use kikoe_core::pipeline::{Engines, EventSink, PipelineConfig, PipelineEvent, PipelineHandle};
-use kikoe_core::translate::PromptStyle;
+use kikoe_core::translate::{GlossaryEntry, PromptStyle, sanitize_glossary};
 use kikoe_core::worker::{WorkerConfig, WorkerModel, WorkerTranslator};
 use serde::{Deserialize, Serialize};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 use crate::models::ModelState;
 use crate::settings::{LogicalRect, OverlaySettings, Settings};
@@ -137,9 +140,8 @@ async fn list_sources() -> Result<Vec<SourceInfo>, String> {
         .map_err(|_| "device enumeration failed".to_string())?
 }
 
-#[tauri::command]
-fn set_language(app: AppHandle, state: State<'_, AppState>, lang: String) -> Result<u64, String> {
-    let lang = TargetLanguage::parse(&lang).ok_or_else(|| format!("unsupported language {lang:?}"))?;
+fn set_language_inner(app: &AppHandle, lang: TargetLanguage) -> u64 {
+    let state = app.state::<AppState>();
     state.lang.set(lang);
     let (_, epoch) = state.lang.current();
     let settings = {
@@ -148,9 +150,15 @@ fn set_language(app: AppHandle, state: State<'_, AppState>, lang: String) -> Res
         let _ = g.settings.save();
         g.settings.clone()
     };
-    emit_app(&app, AppEvent::Language { lang, epoch });
-    emit_app(&app, AppEvent::Settings { settings });
-    Ok(epoch)
+    emit_app(app, AppEvent::Language { lang, epoch });
+    emit_app(app, AppEvent::Settings { settings });
+    epoch
+}
+
+#[tauri::command]
+fn set_language(app: AppHandle, lang: String) -> Result<u64, String> {
+    let lang = TargetLanguage::parse(&lang).ok_or_else(|| format!("unsupported language {lang:?}"))?;
+    Ok(set_language_inner(&app, lang))
 }
 
 #[derive(Deserialize)]
@@ -160,6 +168,7 @@ struct SettingsPatch {
     use_gpu: Option<bool>,
     asr_model: Option<String>,
     overlay: Option<OverlaySettings>,
+    glossary: Option<Vec<GlossaryEntry>>,
 }
 
 #[tauri::command]
@@ -192,6 +201,13 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, patch: SettingsPa
                 let _ = if g.settings.overlay.visible { w.show() } else { w.hide() };
             }
         }
+        if let Some(entries) = patch.glossary {
+            let clean = sanitize_glossary(&entries);
+            g.settings.glossary = clean.clone();
+            if let Some(p) = g.pipeline.as_ref() {
+                p.set_glossary(clean);
+            }
+        }
         g.settings.save()?;
         g.settings.clone()
     };
@@ -199,9 +215,9 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, patch: SettingsPa
     Ok(settings)
 }
 
-#[tauri::command]
-fn reset_overlay_position(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+fn reset_overlay_inner(app: &AppHandle) -> Result<(), String> {
     let w = app.get_webview_window("overlay").ok_or("overlay window missing")?;
+    let state = app.state::<AppState>();
     // Reset is also the recovery path for a hidden, locked, or off-screen overlay.
     let settings = {
         let mut g = state.inner.lock().unwrap();
@@ -214,7 +230,7 @@ fn reset_overlay_position(app: AppHandle, state: State<'_, AppState>) -> Result<
         let _ = g.settings.save();
         g.settings.clone()
     };
-    emit_app(&app, AppEvent::Settings { settings });
+    emit_app(app, AppEvent::Settings { settings });
     let _ = w.set_ignore_cursor_events(false);
     let _ = w.set_size(tauri::LogicalSize::new(900.0, 150.0));
     if let Ok(Some(m)) = w.primary_monitor() {
@@ -225,6 +241,47 @@ fn reset_overlay_position(app: AppHandle, state: State<'_, AppState>) -> Result<
     }
     w.show().map_err(|e| e.to_string())?;
     w.set_always_on_top(true).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reset_overlay_position(app: AppHandle) -> Result<(), String> {
+    reset_overlay_inner(&app)
+}
+
+fn toggle_overlay_visible(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let settings = {
+        let mut g = state.inner.lock().unwrap();
+        g.settings.overlay.visible = !g.settings.overlay.visible;
+        if let Some(w) = app.get_webview_window("overlay") {
+            let _ = if g.settings.overlay.visible { w.show() } else { w.hide() };
+        }
+        let _ = g.settings.save();
+        g.settings.clone()
+    };
+    emit_app(app, AppEvent::Settings { settings });
+}
+
+fn toggle_overlay_click_through(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let settings = {
+        let mut g = state.inner.lock().unwrap();
+        g.settings.overlay.click_through = !g.settings.overlay.click_through;
+        if let Some(w) = app.get_webview_window("overlay") {
+            let _ = w.set_ignore_cursor_events(g.settings.overlay.click_through);
+        }
+        let _ = g.settings.save();
+        g.settings.clone()
+    };
+    emit_app(app, AppEvent::Settings { settings });
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
 }
 
 fn restore_overlay_bounds(w: &tauri::WebviewWindow, overlay: &OverlaySettings) {
@@ -398,10 +455,10 @@ fn start_verification(app: AppHandle, state: &AppState, spec: &'static kikoe_cor
 
 // ------------------------------------------------------------------ session
 
-#[tauri::command]
-fn start(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+fn start_inner(app: AppHandle) -> Result<(), String> {
     let cancel = Arc::new(AtomicBool::new(false));
     {
+        let state = app.state::<AppState>();
         let mut g = state.inner.lock().unwrap();
         if g.pipeline.is_some() || matches!(g.phase, Phase::Loading | Phase::Stopping) {
             return Err("already running".into());
@@ -428,6 +485,11 @@ fn start(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+fn start(app: AppHandle) -> Result<(), String> {
+    start_inner(app)
 }
 
 fn set_loading(app: &AppHandle, cancel: &AtomicBool, detail: &str) -> bool {
@@ -531,8 +593,9 @@ fn start_session(app: &AppHandle, cancel: &AtomicBool) -> Result<(), (Phase, Str
         }
         let _ = app2.emit(EVT_PIPELINE, &e);
     });
+    let glossary = st.inner.lock().unwrap().settings.glossary.clone();
     let handle = PipelineHandle::start(
-        PipelineConfig::default(),
+        PipelineConfig { glossary, ..PipelineConfig::default() },
         clock,
         capture,
         Engines { vad: Box::new(vad), asr: Box::new(asr), translator: Box::new(translator) },
@@ -556,9 +619,9 @@ fn start_session(app: &AppHandle, cancel: &AtomicBool) -> Result<(), (Phase, Str
     Ok(())
 }
 
-#[tauri::command]
-fn stop(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+fn stop_inner(app: AppHandle) -> Result<(), String> {
     let handle = {
+        let state = app.state::<AppState>();
         let mut g = state.inner.lock().unwrap();
         if let Some(c) = g.start_cancel.take() {
             c.store(true, Ordering::Release);
@@ -575,6 +638,11 @@ fn stop(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
         set_phase(&app, Phase::Idle, Some(format!("Stopped in {:.0} ms", report.stop_ms)));
     });
     Ok(())
+}
+
+#[tauri::command]
+fn stop(app: AppHandle) -> Result<(), String> {
+    stop_inner(app)
 }
 
 fn stop_blocking(app: &AppHandle) {
@@ -605,14 +673,121 @@ fn verify_present_models(app: &AppHandle) {
     }
 }
 
+fn shortcut_overlay() -> Shortcut {
+    Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyO)
+}
+
+fn shortcut_click_through() -> Shortcut {
+    Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyL)
+}
+
+fn setup_shortcuts(app: &AppHandle) {
+    for (name, sc) in [("toggle overlay", shortcut_overlay()), ("toggle click-through", shortcut_click_through())] {
+        if let Err(e) = app.global_shortcut().register(sc) {
+            log::warn!("could not register global shortcut for {name}: {e}");
+        }
+    }
+}
+
+fn setup_tray(app: &AppHandle) {
+    let show = MenuItemBuilder::with_id("tray_show", "Show KikoeLive").build(app);
+    let toggle_run = MenuItemBuilder::with_id("tray_toggle_run", "Start / Stop").build(app);
+    let lang_en = MenuItemBuilder::with_id("tray_lang_en", "English").build(app);
+    let lang_es = MenuItemBuilder::with_id("tray_lang_es", "Español").build(app);
+    let toggle_ov = MenuItemBuilder::with_id("tray_toggle_ov", "Show / Hide overlay (Ctrl+Alt+O)").build(app);
+    let toggle_lock = MenuItemBuilder::with_id("tray_toggle_lock", "Toggle click-through (Ctrl+Alt+L)").build(app);
+    let reset_ov = MenuItemBuilder::with_id("tray_reset_ov", "Reset overlay position").build(app);
+    let quit = MenuItemBuilder::with_id("tray_quit", "Quit").build(app);
+    let (Ok(show), Ok(toggle_run), Ok(lang_en), Ok(lang_es), Ok(toggle_ov), Ok(toggle_lock), Ok(reset_ov), Ok(quit)) =
+        (show, toggle_run, lang_en, lang_es, toggle_ov, toggle_lock, reset_ov, quit)
+    else {
+        return;
+    };
+    let (Ok(s1), Ok(s2), Ok(s3)) = (
+        PredefinedMenuItem::separator(app),
+        PredefinedMenuItem::separator(app),
+        PredefinedMenuItem::separator(app),
+    ) else {
+        return;
+    };
+    let Ok(menu) = MenuBuilder::new(app)
+        .items(&[&show, &s1, &toggle_run, &lang_en, &lang_es, &s2, &toggle_ov, &toggle_lock, &reset_ov, &s3, &quit])
+        .build()
+    else {
+        return;
+    };
+    let mut builder = TrayIconBuilder::with_id("kikoe-tray")
+        .tooltip("KikoeLive")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray_show" => show_main_window(app),
+            "tray_toggle_run" => {
+                let running = {
+                    let st = app.state::<AppState>();
+                    let g = st.inner.lock().unwrap();
+                    g.pipeline.is_some() || matches!(g.phase, Phase::Loading | Phase::Running)
+                };
+                if running {
+                    let _ = stop_inner(app.clone());
+                } else if let Err(e) = start_inner(app.clone()) {
+                    log::warn!("tray start failed: {e}");
+                }
+            }
+            "tray_lang_en" => {
+                set_language_inner(app, TargetLanguage::En);
+            }
+            "tray_lang_es" => {
+                set_language_inner(app, TargetLanguage::Es);
+            }
+            "tray_toggle_ov" => toggle_overlay_visible(app),
+            "tray_toggle_lock" => toggle_overlay_click_through(app),
+            "tray_reset_ov" => {
+                let _ = reset_overlay_inner(app);
+            }
+            "tray_quit" => {
+                stop_blocking(app);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    if let Err(e) = builder.build(app) {
+        log::warn!("could not create system tray icon: {e}");
+    }
+}
+
 pub fn run() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     kikoe_asr::install_logging();
     let settings = Settings::load();
     let lang = LanguageControl::new(settings.target_language);
     let overlay_init = settings.overlay.clone();
+    let sc_overlay = shortcut_overlay();
+    let sc_lock = shortcut_click_through();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |app, shortcut, event| {
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    if *shortcut == sc_overlay {
+                        toggle_overlay_visible(app);
+                    } else if *shortcut == sc_lock {
+                        toggle_overlay_click_through(app);
+                    }
+                })
+                .build(),
+        )
         .manage(AppState {
             inner: Mutex::new(Inner {
                 settings,
@@ -648,6 +823,8 @@ pub fn run() {
                     let _ = w.show();
                 }
             }
+            setup_tray(app.handle());
+            setup_shortcuts(app.handle());
             verify_present_models(app.handle());
             Ok(())
         })

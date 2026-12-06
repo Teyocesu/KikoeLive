@@ -1,14 +1,15 @@
 # PLAN.md — mutable implementation plan
 
-Updated 2026-12-06 (Windows follow-up rounds: `ui/frontend-revamp`, `mt/spanish-quality`, `feat/memory-and-desktop-reliability`).
+Updated 2026-12-06 (PR #1 merged to `impl/integrated-app`; active branch `feat/generic-glossary-hotkeys-tray`).
 
 ## Done in this round
 - [x] Shared pipeline crate with unit + simulation tests (`crates/kikoe-core`).
-- [x] WASAPI loopback adapter (validated); ScreenCaptureKit adapter written (uncompiled).
+- [x] WASAPI loopback adapter (validated); ScreenCaptureKit adapter **compiled green in CI (`macos-26`, Metal)** (runtime on M1 still pending).
 - [x] whisper.cpp ASR + Silero VAD adapters; llama.cpp translation worker process.
 - [x] Evaluation harness (text MT, ASR, full pipeline from file, live loopback).
-- [x] Tauri app: redesigned native desktop UI + cinema floating overlay, persisted overlay placement, click-through lock, Alt+F4 protection, loading/verify cancellation, model manager, live switching.
-- [x] Windows toolchain, CUDA build, portable test artifact, CI workflow updated.
+- [x] Tauri app: redesigned native desktop UI + cinema floating overlay, persisted overlay placement, click-through lock, Alt+F4 protection, system tray, global hotkeys (`Ctrl+Alt+O` / `Ctrl+Alt+L`), live user-editable glossary, model manager, live switching.
+- [x] Creator-agnostic prompt defaults (removed hardcoded Hololive/Pekora names; universal streaming glossary + user glossary).
+- [x] Windows toolchain, CUDA build, portable test artifact, CI workflow green 5/5 (Ubuntu, Windows, macOS 15/26).
 - [x] EN and ES evaluated separately; translator chosen by measurement (EVIDENCE.md).
 - [x] Windows Whisper CPU `/O2` + `GGML_LLAMAFILE=ON` fix (`230.5 s → 13.3 s`, 17.3×).
 - [x] Spanish MT quality pass (`11/88 → 8/88` major errors, 0 EN regressions).

@@ -2,7 +2,7 @@
 // Lets Vite dev server render and exercise both the main window and floating
 // overlay in a standard browser without the Rust/Tauri runtime.
 import type {
-  AppEvent, Lang, ModelState, OverlaySettings, PipelineEvent, Settings, Snapshot, SourceInfo,
+  AppEvent, GlossaryEntry, Lang, ModelState, OverlaySettings, PipelineEvent, Settings, Snapshot, SourceInfo,
 } from "./api";
 
 type Listener<T> = (e: T) => void;
@@ -39,6 +39,7 @@ let settings: Settings = {
   asr_model: "whisper-large-v3-turbo",
   use_gpu: true,
   overlay: { visible: true, opacity: 0.8, font_size: 26, click_through: false },
+  glossary: [],
 };
 
 const models: ModelState[] = [
@@ -185,7 +186,7 @@ export const devPreviewApi = {
       version: "0.2.0",
       phase,
       detail: null,
-      settings: { ...settings, overlay: { ...settings.overlay } },
+      settings: { ...settings, overlay: { ...settings.overlay }, glossary: settings.glossary.map((g) => ({ ...g })) },
       models: models.map((m) => ({ ...m })),
       lang,
       epoch,
@@ -210,13 +211,14 @@ export const devPreviewApi = {
     emitApp({ kind: "settings", settings: { ...settings, overlay: { ...settings.overlay } } });
     return epoch;
   },
-  async updateSettings(patch: Partial<{ show_japanese: boolean; source_id: string | null; use_gpu: boolean; asr_model: string; overlay: OverlaySettings }>): Promise<Settings> {
+  async updateSettings(patch: Partial<{ show_japanese: boolean; source_id: string | null; use_gpu: boolean; asr_model: string; overlay: OverlaySettings; glossary: GlossaryEntry[] }>): Promise<Settings> {
     settings = {
       ...settings,
       ...patch,
       overlay: patch.overlay ? { ...patch.overlay } : { ...settings.overlay },
+      glossary: patch.glossary ? patch.glossary.map((g) => ({ ...g })) : settings.glossary.map((g) => ({ ...g })),
     };
-    emitApp({ kind: "settings", settings: { ...settings, overlay: { ...settings.overlay } } });
+    emitApp({ kind: "settings", settings: { ...settings, overlay: { ...settings.overlay }, glossary: settings.glossary.map((g) => ({ ...g })) } });
     return settings;
   },
   async resetOverlay(): Promise<void> {

@@ -10,7 +10,7 @@ import "./styles.css";
 
 interface Line { seg: number; ja: string; text?: string; lang?: Lang; note?: string }
 interface Dl { state: string; downloaded: number; total: number; bps: number; error: string | null }
-type PanelTab = "overlay" | "models" | "diagnostics";
+type PanelTab = "overlay" | "glossary" | "models" | "diagnostics";
 
 function statusOf(phase: Phase, ps: PipelineState | null, detail: string | null): { label: string; tone: string; hint?: string } {
   switch (phase) {
@@ -52,6 +52,8 @@ function App() {
   const [dls, setDls] = useState<Record<string, Dl>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [tab, setTab] = useState<PanelTab>("overlay");
+  const [glossSrc, setGlossSrc] = useState("");
+  const [glossDst, setGlossDst] = useState("");
   const initTabSet = useRef(false);
   const langRef = useRef<Lang>("en");
 
@@ -137,6 +139,21 @@ function App() {
   };
   const patch = async (p: Parameters<typeof api.updateSettings>[0]) => {
     try { setSettings(await api.updateSettings(p)); } catch (e) { setNotice(String(e)); }
+  };
+  const addGlossary = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settings) return;
+    const source = glossSrc.trim();
+    const target = glossDst.trim();
+    if (!source || !target) return;
+    const next = [...settings.glossary.filter((g) => g.source !== source), { source, target }].slice(0, 40);
+    setGlossSrc("");
+    setGlossDst("");
+    await patch({ glossary: next });
+  };
+  const removeGlossary = async (source: string) => {
+    if (!settings) return;
+    await patch({ glossary: settings.glossary.filter((g) => g.source !== source) });
   };
   const useExisting = async (m: ModelState) => {
     const picked = await open({
@@ -358,6 +375,15 @@ function App() {
           <button
             type="button"
             role="tab"
+            aria-selected={tab === "glossary"}
+            className={tab === "glossary" ? "tab is-active" : "tab"}
+            onClick={() => setTab("glossary")}
+          >
+            Glossary{settings.glossary.length > 0 ? ` (${settings.glossary.length})` : ""}
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={tab === "models"}
             className={tab === "models" ? "tab is-active" : "tab"}
             onClick={() => setTab("models")}
@@ -378,7 +404,7 @@ function App() {
         {tab === "overlay" && (
           <div className="tab-panel" role="tabpanel">
             <div className="prop-row">
-              <label htmlFor="ov-vis">Floating subtitles</label>
+              <label htmlFor="ov-vis">Floating subtitles <span className="kbd-hint">Ctrl+Alt+O</span></label>
               <label className="switch">
                 <input
                   id="ov-vis"
@@ -391,7 +417,7 @@ function App() {
             </div>
 
             <div className="prop-row">
-              <label htmlFor="ov-lock">Click-through</label>
+              <label htmlFor="ov-lock">Click-through <span className="kbd-hint">Ctrl+Alt+L</span></label>
               <label className="switch">
                 <input
                   id="ov-lock"
@@ -447,6 +473,63 @@ function App() {
                 Reset position
               </button>
             </div>
+          </div>
+        )}
+
+        {tab === "glossary" && (
+          <div className="tab-panel" role="tabpanel">
+            <form className="gloss-form" onSubmit={(e) => void addGlossary(e)}>
+              <input
+                type="text"
+                className="gloss-input"
+                placeholder="Japanese term"
+                aria-label="Japanese term"
+                maxLength={64}
+                value={glossSrc}
+                onChange={(e) => setGlossSrc(e.target.value)}
+              />
+              <input
+                type="text"
+                className="gloss-input"
+                placeholder="Translation"
+                aria-label="Translation"
+                maxLength={64}
+                value={glossDst}
+                onChange={(e) => setGlossDst(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="flat-btn"
+                disabled={!glossSrc.trim() || !glossDst.trim() || settings.glossary.length >= 40}
+              >
+                Add
+              </button>
+            </form>
+            {settings.glossary.length === 0 ? (
+              <p className="dim-text gloss-empty">
+                Add creator names, catchphrases, or game terms — applies live.
+              </p>
+            ) : (
+              <ul className="gloss-list">
+                {settings.glossary.map((g) => (
+                  <li key={g.source} className="gloss-row">
+                    <span className="gloss-pair">
+                      <span className="gloss-src" lang="ja">{g.source}</span>
+                      <span className="dim-text">→</span>
+                      <span className="gloss-dst">{g.target}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="text-btn"
+                      aria-label={`Remove ${g.source}`}
+                      onClick={() => void removeGlossary(g.source)}
+                    >
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
 

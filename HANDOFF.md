@@ -1,6 +1,7 @@
 # HANDOFF.md — current state (2026-12-06)
 
-Active branch `feat/memory-and-desktop-reliability` (stacked on pushed branches `ui/frontend-revamp` → `mt/spanish-quality`; `main` untouched).
+PR #1 merged to `impl/integrated-app` (5/5 CI green incl. macOS Metal + ScreenCaptureKit).
+Active branch `feat/generic-glossary-hotkeys-tray`: creator-agnostic prompt + live user glossary, native system tray, and global hotkeys (`Ctrl+Alt+O`, `Ctrl+Alt+L`).
 
 ## What exists and works (Windows 11, Ryzen 7 7735HS, RTX 4050 — the target PC)
 * **KikoeLive desktop app** (Tauri 2 + React + Rust): main window + floating
@@ -22,9 +23,7 @@ Active branch `feat/memory-and-desktop-reliability` (stacked on pushed branches 
   audio was available, so real-stream quality is **unknown**.
 
 ## Known problems / blockers
-1. **macOS untested**: ScreenCaptureKit adapter written against
-   `screencapturekit` 11 but never compiled; Metal build never run; M1 memory
-   with the 3 GB translator unknown.
+1. **macOS runtime untested**: `kikoe-capture` (ScreenCaptureKit) + Metal app now **compiles green in CI** (`macos-26`, Xcode 26 SDK), but has not been run on physical M1 hardware yet; 8 GiB memory with the 3 GB translator remains unknown.
 2. **CPU-only Whisper fixed (`230.5 s → 13.3 s`, 17.3×)** via MSVC `/O2` + `GGML_LLAMAFILE=ON`
    in `scripts/dev-env.ps1` and CI; `large-v3-turbo` on CPU alone is still ~2× slower than real time, so GPU remains recommended for live use.
 3. The RTX 4050 here is shared with other heavy GPU apps; with them active the

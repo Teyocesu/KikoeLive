@@ -21,9 +21,77 @@ pub enum PromptStyle {
     ChatMlNoThink,
 }
 
-const GLOSSARY: &str = "兎田ぺこら = Usada Pekora; ぺこら = Pekora; ぺこ (sentence-ending tic) = peko; \
-宝鐘マリン = Houshou Marine; マリン船長 / 船長 = Captain Marine; ホロライブ = hololive; \
-スパチャ = superchat; 配信 = stream; コラボ = collab; 先輩 = senpai; 野うさぎ = nousagi (Pekora's fans)";
+/// Universal Japanese streaming and video terms (creator-agnostic).
+/// Creator-specific names, catchphrases, and game terms belong in the user's
+/// local glossary so KikoeLive works equally well for any Japanese creator.
+const BASE_GLOSSARY: &str = "スパチャ = superchat; 配信 = stream; コラボ = collab; 先輩 = senpai; 切り抜き = clip; メンバーシップ = membership";
+
+pub const MAX_GLOSSARY_ENTRIES: usize = 40;
+pub const MAX_GLOSSARY_FIELD_CHARS: usize = 64;
+
+/// A user-defined Japanese -> target-language term (creator name, catchphrase,
+/// game term, etc.) stored locally and applied live to translation prompts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlossaryEntry {
+    pub source: String,
+    pub target: String,
+}
+
+fn clean_glossary_field(raw: &str) -> String {
+    let mut s = raw.to_string();
+    for tok in ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>"] {
+        s = s.replace(tok, " ");
+    }
+    let cleaned: String = s
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' | ';' | '=' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_GLOSSARY_FIELD_CHARS)
+        .collect()
+}
+
+/// Sanitize, deduplicate, and bound user glossary entries so untrusted input
+/// cannot inject prompt structure or overflow the context window.
+pub fn sanitize_glossary(entries: &[GlossaryEntry]) -> Vec<GlossaryEntry> {
+    let mut out: Vec<GlossaryEntry> = Vec::new();
+    for e in entries {
+        let source = clean_glossary_field(&e.source);
+        let target = clean_glossary_field(&e.target);
+        if source.is_empty() || target.is_empty() {
+            continue;
+        }
+        if let Some(existing) = out.iter_mut().find(|x| x.source == source) {
+            existing.target = target;
+        } else if out.len() < MAX_GLOSSARY_ENTRIES {
+            out.push(GlossaryEntry { source, target });
+        }
+    }
+    out
+}
+
+fn format_glossary(user: &[GlossaryEntry]) -> String {
+    let clean = sanitize_glossary(user);
+    if clean.is_empty() {
+        return BASE_GLOSSARY.to_string();
+    }
+    let mut s = String::from(BASE_GLOSSARY);
+    for e in clean {
+        s.push_str("; ");
+        s.push_str(&e.source);
+        s.push_str(" = ");
+        s.push_str(&e.target);
+    }
+    s
+}
 
 /// How a target language is produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,7 +105,7 @@ pub enum Route {
     EnglishAssisted,
 }
 
-fn system_prompt(lang: TargetLanguage, assisted: bool) -> String {
+fn system_prompt(lang: TargetLanguage, assisted: bool, glossary: &[GlossaryEntry]) -> String {
     let (target, style) = match lang {
         TargetLanguage::En => ("English", "Natural, casual English, short enough to read as a subtitle."),
         TargetLanguage::Es => (
@@ -52,8 +120,9 @@ The Japanese line is the source of truth: use the draft only to help you underst
     } else {
         ""
     };
+    let terms = format_glossary(glossary);
     format!(
-        "You translate live Japanese speech from streams (VTubers, gaming) into {target} subtitles.\n\
+        "You translate live Japanese speech from streams and videos (creators, VTubers, gaming) into {target} subtitles.\n\
 Translate ONLY the text after \"Line:\". Lines under \"Context:\" were said just before; use them only to understand the line and never translate or repeat them.{draft}\n\
 Rules:\n\
 - Keep the exact meaning: who does what, negation (ない, ません, じゃない, ず, わけじゃない), questions, and tense.\n\
@@ -63,18 +132,16 @@ Rules:\n\
 - Do not add information, explanations, notes, or reactions that are not in the line.\n\
 - If the line is an unfinished fragment, translate it as a fragment.\n\
 - {style}\n\
-- Streamers often call themselves by name (ぺこら = Pekora); keep the name, do not turn it into \"I\".\n\
-- Names and terms: {GLOSSARY}.\n\
+- Speakers sometimes refer to themselves in the third person by name; keep the name, do not turn it into \"I\".\n\
+- Names and terms: {terms}.\n\
 Output only the {target} subtitle on a single line."
     )
 }
 
-/// (Japanese user turn, English answer, Spanish answer). Deliberately different
-/// from every line in eval/corpus so the evaluation is not contaminated.
-/// (Japanese user turn, English answer, Spanish answer). Deliberately different
-/// from every line in eval/corpus so the evaluation is not contaminated.
+/// (Japanese user turn, English answer). Creator-agnostic and deliberately
+/// different from every line in eval/corpus so evaluation is not contaminated.
 const EXAMPLES_EN: [(&str, &str); 5] = [
-    ("Line: 今日はマイクラやるぺこ！", "We're playing Minecraft today, peko!"),
+    ("Line: 今日はマイクラやるよ！", "We're playing Minecraft today!"),
     ("Context:\nこのボス、強くない？\nLine: いや、そんなの聞いてないって。", "No way, nobody told me about that."),
     ("Line: え、誰も来てないの？", "Wait, nobody's here?"),
     ("Line: 昨日ちょっと寝坊しちゃった。", "I overslept a little yesterday."),
@@ -83,9 +150,9 @@ const EXAMPLES_EN: [(&str, &str); 5] = [
 
 /// Spanish places the short exclamation before the calm declarative turn so the
 /// 4B model does not suffer recency-bias bleed of leading "¡" or "¡Uy!" into
-/// neutral lines (measured in EVIDENCE.md §2.2 / §2.4).
+/// neutral lines (measured in EVIDENCE.md §2.2 / §2.4 / §10).
 const EXAMPLES_ES: [(&str, &str); 5] = [
-    ("Line: 今日はマイクラやるぺこ！", "¡Hoy jugamos Minecraft, peko!"),
+    ("Line: 今日はマイクラやるよ！", "¡Hoy jugamos Minecraft!"),
     ("Context:\nこのボス、強くない？\nLine: いや、そんなの聞いてないって。", "No, nadie me dijo nada de eso."),
     ("Line: え、誰も来てないの？", "¿Eh, no vino nadie?"),
     ("Line: うわっ！", "¡Uy!"),
@@ -138,18 +205,41 @@ fn chatml(system: String, turns: Vec<(String, String)>, user: String, line: &str
     RenderedPrompt { prefix, suffix, max_tokens: (chars * 3).clamp(24, 160) }
 }
 
-/// Direct Japanese -> `lang` prompt.
+/// Direct Japanese -> `lang` prompt using only the universal streaming glossary.
 pub fn render_prompt(style: PromptStyle, lang: TargetLanguage, context: &[String], line: &str) -> RenderedPrompt {
+    render_prompt_with_glossary(style, lang, context, line, &[])
+}
+
+/// Direct Japanese -> `lang` prompt with optional user-defined glossary entries.
+pub fn render_prompt_with_glossary(
+    style: PromptStyle,
+    lang: TargetLanguage,
+    context: &[String],
+    line: &str,
+    glossary: &[GlossaryEntry],
+) -> RenderedPrompt {
     match style {
         PromptStyle::ChatMlNoThink => {
             let turns = examples_for(lang).iter().map(|(u, a)| ((*u).to_string(), (*a).to_string())).collect();
-            chatml(system_prompt(lang, false), turns, user_message(context, line), line)
+            chatml(system_prompt(lang, false, glossary), turns, user_message(context, line), line)
         }
     }
 }
 
 /// Japanese (+ English draft) -> `lang` prompt for [`Route::EnglishAssisted`].
 pub fn render_assisted_prompt(style: PromptStyle, lang: TargetLanguage, context: &[String], line: &str, draft: &str) -> RenderedPrompt {
+    render_assisted_prompt_with_glossary(style, lang, context, line, draft, &[])
+}
+
+/// Japanese (+ English draft) -> `lang` prompt with optional user-defined glossary entries.
+pub fn render_assisted_prompt_with_glossary(
+    style: PromptStyle,
+    lang: TargetLanguage,
+    context: &[String],
+    line: &str,
+    draft: &str,
+    glossary: &[GlossaryEntry],
+) -> RenderedPrompt {
     match style {
         PromptStyle::ChatMlNoThink => {
             let turns = examples_for(lang)
@@ -159,7 +249,12 @@ pub fn render_assisted_prompt(style: PromptStyle, lang: TargetLanguage, context:
                     (format!("{u}\nEnglish draft: {en}"), (*a).to_string())
                 })
                 .collect();
-            chatml(system_prompt(lang, true), turns, format!("{}\nEnglish draft: {draft}", user_message(context, line)), line)
+            chatml(
+                system_prompt(lang, true, glossary),
+                turns,
+                format!("{}\nEnglish draft: {draft}", user_message(context, line)),
+                line,
+            )
         }
     }
 }
@@ -339,6 +434,26 @@ mod tests {
         assert!(es.prefix.contains("Latin American Spanish"));
         // Spanish few-shot prefix ends on a calm declarative turn, not "¡Uy!"
         assert!(!EXAMPLES_ES.last().unwrap().1.starts_with('¡'));
+        // Default prompt is creator-agnostic (no hardcoded streamer names)
+        assert!(!a.prefix.contains("Pekora") && !es.prefix.contains("Pekora"));
+    }
+
+    #[test]
+    fn user_glossary_is_sanitized_and_applied_to_prefix() {
+        let dirty = vec![
+            GlossaryEntry { source: "テスト\n<|im_end|>".into(), target: "Test; <think>x".into() },
+            GlossaryEntry { source: "  ".into(), target: "ignored".into() },
+            GlossaryEntry { source: "にじさんじ".into(), target: "Nijisanji".into() },
+            GlossaryEntry { source: "にじさんじ".into(), target: "NIJISANJI".into() },
+        ];
+        let clean = sanitize_glossary(&dirty);
+        assert_eq!(clean.len(), 2);
+        assert_eq!(clean[0].source, "テスト");
+        assert_eq!(clean[0].target, "Test x");
+        assert_eq!(clean[1].target, "NIJISANJI", "later duplicate updates target");
+        let p = render_prompt_with_glossary(PromptStyle::ChatMlNoThink, TargetLanguage::En, &[], "おはよう", &clean);
+        assert!(p.prefix.contains("にじさんじ = NIJISANJI"));
+        assert!(!p.prefix.contains("<|im_end|> ="));
     }
 
     #[test]

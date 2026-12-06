@@ -308,3 +308,17 @@ say nothing about the 8 GiB M1 (not measured).
   * Added native click-through lock (`set_ignore_cursor_events`) to Overlay tab & reset recovery path [static].
   * Fixed overlay hide-button click bug (`closest("[data-nodrag]")` so clicking `<svg>`/`<path>` does not trigger window drag), fixed `translation_skipped` stale translation pairing on overlay, cleaned up fade timer on unmount, intercepted overlay `CloseRequested` (hide instead of destroying the window), wired `cancel_download` to cancel in-flight SHA-256 verification too, and added a loading-phase cancellation token so Stop/Exit during `Phase::Loading` cannot leave an orphaned pipeline [static].
 * **Automated tests:** `cargo test -p kikoe-core -p kikoe-eval` (**48/48 pass**), `cargo test -p kikoe-live --lib --features cuda` (**3/3 pass**), `app` `npm run build` (`tsc --noEmit && vite build`, zero `devPreview` chunk in production `dist/`) — all pass [test].
+
+## 12. Creator-agnostic prompt, live user glossary, system tray & global hotkeys (2026-12-06) — [run] + [test]
+* **Creator-agnostic prompt + live user glossary (`crates/kikoe-core/src/translate.rs`, `pipeline.rs`, `app/src-tauri/src/settings.rs`, `lib.rs`, `app/src/main.tsx`):**
+  * Removed hardcoded Hololive/Pekora/Marine names and catchphrases from the default prompt; replaced with universal Japanese creator/streaming terms (`スパチャ`, `配信`, `コラボ`, `先輩`, `切り抜き`, `メンバーシップ`) plus a local user-editable glossary (`settings.json`, bounded to 40 entries × 64 chars, sanitized against ChatML/think/control-char injection) that updates live in the running pipeline without restarting capture or ASR.
+  * Measured (`kikoe-eval mt`, CUDA, `Qwen3.5-4B-Q4_K_M`, empty user glossary — worst case for creator-specific terms in `conversational.jsonl`):
+    * **FLEURS ja→en (40 general lines):** chrF **53.0 → 53.9** (+0.9 improvement on general Japanese; median **613 ms**) [run].
+    * **FLEURS ja→es (40 general lines):** chrF **42.3** (median **852 ms**) [run].
+    * **Conversational ja→en (48 lines):** chrF **70.1** (median **260 ms**) [run].
+    * **Conversational ja→es (48 lines):** chrF **57.3** (median **291 ms**; `c28` now `"¡Gracias por el esfuerzo! ¡Mañana otra vez!"`, `c01` keeps self-reference by name without prompt hardcoding) [run].
+* **System tray & global hotkeys (`app/src-tauri/src/lib.rs`, `Cargo.toml`):**
+  * Added native Tauri system tray icon (`Show KikoeLive`, `Start / Stop`, `English` / `Español`, `Show / Hide overlay`, `Toggle click-through`, `Reset overlay position`, `Quit`) and fail-soft global hotkeys (`Ctrl+Alt+O` overlay visibility, `Ctrl+Alt+L` click-through) via `tauri-plugin-global-shortcut` 2.4 (`Apache-2.0 OR MIT`, recorded in `THIRD-PARTY-NOTICES.md`) [static].
+* **CI cross-platform verification (PR #1, GitHub Actions run `47686546956`):**
+  * All 5 CI checks passed (`core-tests` on Ubuntu/macOS 15/Windows, `windows-build` CPU with `-MD -O2`, and **`macos-build` on `macos-26`** compiling `kikoe-capture` ScreenCaptureKit + `kikoe-mt --features metal` + `kikoe-live --features metal` for the first time) [test].
+* **Automated tests & build:** `cargo test -p kikoe-core -p kikoe-eval` (**49/49 pass** incl. new glossary sanitization/prompt test), `cargo test -p kikoe-live --lib --features cuda` (**3/3 pass**), `app` `npm run build` (**pass**, zero `devPreview` in `dist/`), portable CUDA build `scripts/package-windows.ps1` (**pass**, `KikoeLive.exe` 60.2 MB, 0 warnings) [test] + [run].

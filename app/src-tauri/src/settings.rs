@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use kikoe_core::lang::TargetLanguage;
 use kikoe_core::models::{DEFAULT_ASR_ID, VerifiedRecord};
+use kikoe_core::translate::GlossaryEntry;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,6 +81,8 @@ pub struct Settings {
     pub asr_model: String,
     pub use_gpu: bool,
     pub overlay: OverlaySettings,
+    /// User-defined Japanese -> target-language terms (creator names, game terms, etc.).
+    pub glossary: Vec<GlossaryEntry>,
     /// Model files the user pointed at (already on disk elsewhere); used only after verification.
     pub model_paths: HashMap<String, String>,
     pub verified: Vec<VerifiedRecord>,
@@ -94,6 +97,7 @@ impl Default for Settings {
             asr_model: DEFAULT_ASR_ID.into(),
             use_gpu: true,
             overlay: OverlaySettings::default(),
+            glossary: Vec::new(),
             model_paths: HashMap::new(),
             verified: Vec::new(),
         }
