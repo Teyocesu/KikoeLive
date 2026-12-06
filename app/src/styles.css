@@ -650,10 +650,16 @@ select:disabled {
 /* User Glossary Tab */
 .gloss-form {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 62px auto;
   gap: 6px;
   padding: 6px 0 8px;
   border-bottom: 1px solid var(--rule);
+}
+
+.gloss-scope {
+  height: 28px;
+  padding: 0 4px;
+  font-size: 11.5px;
 }
 
 .gloss-input {

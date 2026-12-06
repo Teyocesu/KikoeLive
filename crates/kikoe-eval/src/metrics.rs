@@ -253,11 +253,13 @@ fn fmt_s(s: &Summary) -> String {
 
 pub fn pipeline_markdown(src: &str, an: &Analysis, st: &PipelineStats, stop: &StopReport) -> String {
     let mut md = format!("# Pipeline run: `{src}`\n\n");
+    let has_truth_lat = an.latency_start_en.n > 0 || an.latency_start_es.n > 0;
+    let lat_kind = if has_truth_lat { "subtitle (truth)" } else { "published (pipeline, no UI)" };
     fn pick<'a>(a: &'a Summary, b: &'a Summary) -> &'a Summary {
         if a.n > 0 { a } else { b }
     }
     md.push_str(&format!(
-        "- corpus CER (ASR vs truth): {:.3}\n- mean chrF en: {:?}, es: {:?}\n- speech start -> subtitle (en): {}\n- speech end -> subtitle (en): {}\n- speech start -> subtitle (es): {}\n- speech end -> subtitle (es): {}\n",
+        "- corpus CER (ASR vs truth): {:.3}\n- mean chrF en: {:?}, es: {:?}\n- speech start -> {lat_kind} (en): {}\n- speech end -> {lat_kind} (en): {}\n- speech start -> {lat_kind} (es): {}\n- speech end -> {lat_kind} (es): {}\n",
         an.corpus_cer,
         an.mean_chrf_en.map(|v| (v * 10.0).round() / 10.0),
         an.mean_chrf_es.map(|v| (v * 10.0).round() / 10.0),
@@ -266,6 +268,13 @@ pub fn pipeline_markdown(src: &str, an: &Analysis, st: &PipelineStats, stop: &St
         fmt_s(pick(&an.latency_start_es, &st.latency.es.speech_start_to_subtitle_ms)),
         fmt_s(pick(&an.latency_end_es, &st.latency.es.speech_end_to_subtitle_ms))
     ));
+    if st.latency.en.ui_ms.n > 0 || st.latency.es.ui_ms.n > 0 {
+        md.push_str(&format!(
+            "- UI render ack ms en: {} | es: {}\n",
+            fmt_s(&st.latency.en.ui_ms),
+            fmt_s(&st.latency.es.ui_ms)
+        ));
+    }
     md.push_str(&format!(
         "- ASR ms: {}\n- MT ms en: {} | es: {}\n- MT queue wait en: {} | es: {}\n",
         fmt_s(&st.latency.asr_ms),
