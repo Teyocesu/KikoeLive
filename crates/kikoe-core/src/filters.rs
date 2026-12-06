@@ -41,9 +41,11 @@ pub enum DropReason {
     DuplicateOfPrevious,
 }
 
-/// Phrases Whisper is known to produce on silence / music in Japanese.
+/// Phrases Whisper is known to produce on silence / music / SFX bursts.
 const HALLUCINATION_PHRASES: &[&str] = &[
     "ご視聴ありがとうございました",
+    "ご視聴いただきありがとうございます",
+    "ご覧いただきありがとうございました",
     "ご清聴ありがとうございました",
     "最後までご視聴いただきありがとうございました",
     "チャンネル登録をお願いします",
@@ -55,6 +57,11 @@ const HALLUCINATION_PHRASES: &[&str] = &[
     "次回もお楽しみに",
     "おやすみなさい",
     "エンディング",
+    "thankyouforwatching",
+    "thanksforwatching",
+    "subscribe",
+    "subtitlesby",
+    "amaraorg",
 ];
 
 const NONVERBAL_WORDS: &[&str] = &[
@@ -118,12 +125,16 @@ pub fn is_nonverbal(text: &str) -> bool {
     NONVERBAL_WORDS.iter().any(|w| bare == *w)
 }
 
-fn matches_hallucination(text: &str) -> bool {
-    let bare: String = text.chars().filter(|c| !is_punct_or_symbol(*c)).collect();
+fn hallucination_bare_len(text: &str) -> Option<usize> {
+    let bare: String = text.chars().filter(|c| !is_punct_or_symbol(*c)).flat_map(char::to_lowercase).collect();
     if bare.is_empty() {
-        return false;
+        return None;
     }
-    HALLUCINATION_PHRASES.iter().any(|p| bare == *p || (bare.contains(p) && bare.chars().count() <= p.chars().count() + 6))
+    let len = bare.chars().count();
+    let hit = HALLUCINATION_PHRASES
+        .iter()
+        .any(|p| bare == *p || (bare.contains(p) && len <= p.chars().count() + 6));
+    hit.then_some(len)
 }
 
 /// Collapse a unit repeated more than `max_repeats` times in a row.
@@ -197,11 +208,25 @@ impl TranscriptFilter {
         if is_nonverbal(&text) {
             return FilterVerdict::Drop(DropReason::Nonverbal);
         }
-        let weak = ev.no_speech_prob > 0.15 || ev.avg_token_prob < 0.55 || ev.vad_mean_prob < 0.55;
-        if matches_hallucination(&text) && weak {
-            return FilterVerdict::Drop(DropReason::LikelyHallucination);
+        let weak = ev.no_speech_prob > 0.15
+            || (ev.avg_token_prob > 0.0 && ev.avg_token_prob < 0.65)
+            || ev.vad_mean_prob < 0.55;
+        if let Some(bare_len) = hallucination_bare_len(&text) {
+            // A canned closing phrase spoken faster than humanly plausible (e.g.
+            // 13-char "ご視聴ありがとうございました" in 480 ms) is a Whisper
+            // hallucination on noise/BGM even when Whisper reports high confidence.
+            let min_plausible_ms = (bare_len * 80).clamp(500, 1_100) as u32;
+            if weak || ev.voiced_ms < min_plausible_ms {
+                return FilterVerdict::Drop(DropReason::LikelyHallucination);
+            }
         }
-        if ev.no_speech_prob > 0.6 && ev.avg_token_prob < 0.4 {
+        // whisper.cpp frequently reports no_speech_prob == 0.0 even on BGM/SFX
+        // bursts; gate very low token confidence directly (real large-v3-turbo
+        // Japanese speech has avg_token_prob min ~0.82, median ~0.95).
+        let low_conf = (ev.no_speech_prob > 0.6 && ev.avg_token_prob < 0.45)
+            || (ev.avg_token_prob > 0.0 && ev.avg_token_prob < 0.35)
+            || (ev.avg_token_prob > 0.0 && ev.avg_token_prob < 0.50 && ev.vad_mean_prob < 0.65 && ev.voiced_ms < 1_000);
+        if low_conf {
             return FilterVerdict::Drop(DropReason::LowConfidence);
         }
         let (cleaned, runaway) = collapse_repetitions(&text, 3);
@@ -256,6 +281,31 @@ mod tests {
         );
         // A streamer genuinely asking for subscriptions, clearly voiced, is kept.
         assert_eq!(f.check("チャンネル登録よろしくお願いします！", &strong(), 0, 1000), FilterVerdict::Keep);
+        // Same canned closing hallucinated on a 480 ms noise burst is dropped even with high Whisper confidence.
+        let fast_halluc = AsrEvidence { voiced_ms: 480, ..strong() };
+        assert_eq!(
+            f.check("ご視聴ありがとうございました", &fast_halluc, 0, 480),
+            FilterVerdict::Drop(DropReason::LikelyHallucination)
+        );
+        // English silence hallucination is also dropped when weak or impossibly short.
+        assert_eq!(
+            f.check("Thank you for watching!", &fast_halluc, 0, 480),
+            FilterVerdict::Drop(DropReason::LikelyHallucination)
+        );
+        // Real quick streamer thank-yous must NOT be false-positived as closing hallucinations.
+        let quick_real = AsrEvidence { voiced_ms: 800, ..strong() };
+        assert_eq!(f.check("スパチャありがとうございました！", &quick_real, 2000, 2800), FilterVerdict::Keep);
+        assert_eq!(f.check("お疲れ様でした！", &quick_real, 4000, 4800), FilterVerdict::Keep);
+    }
+
+    #[test]
+    fn low_token_confidence_dropped_even_when_no_speech_prob_is_zero() {
+        let mut f = TranscriptFilter::new();
+        let garbled = AsrEvidence { no_speech_prob: 0.0, avg_token_prob: 0.28, vad_mean_prob: 0.72, voiced_ms: 830 };
+        assert_eq!(f.check("てぺこりやさいまし", &garbled, 0, 830), FilterVerdict::Drop(DropReason::LowConfidence));
+        // Real stream speech with normal token confidence is preserved.
+        let normal = AsrEvidence { no_speech_prob: 0.0, avg_token_prob: 0.78, vad_mean_prob: 0.72, voiced_ms: 830 };
+        assert_eq!(f.check("でもいけたわ 正直", &normal, 1000, 1830), FilterVerdict::Keep);
     }
 
     #[test]

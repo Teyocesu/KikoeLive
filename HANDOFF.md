@@ -1,7 +1,7 @@
 # HANDOFF.md — current state (2026-12-06)
 
-PR #1 merged to `impl/integrated-app` (5/5 CI green incl. macOS Metal + ScreenCaptureKit).
-Active branch `feat/generic-glossary-hotkeys-tray`: creator-agnostic prompt + live user glossary, native system tray, and global hotkeys (`Ctrl+Alt+O`, `Ctrl+Alt+L`).
+PR #1 and PR #2 merged to `impl/integrated-app` (5/5 CI green incl. macOS Metal + ScreenCaptureKit).
+Active branch `fix/real-stream-filtering-and-eval`: first live Japanese stream evaluation + real-stream Whisper hallucination & confidence filter hardening (EVIDENCE.md §13).
 
 ## What exists and works (Windows 11, Ryzen 7 7735HS, RTX 4050 — the target PC)
 * **KikoeLive desktop app** (Tauri 2 + React + Rust): main window + floating
