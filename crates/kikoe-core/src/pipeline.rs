@@ -597,7 +597,14 @@ fn asr_thread(s: Arc<Shared>, mut asr: Box<dyn AsrEngine>) {
                 s.emit(PipelineEvent::Dropped {
                     seg_id: seg.id,
                     stage: "filter".into(),
-                    reason: format!("{reason:?}: {}", out.text.trim()),
+                    reason: format!(
+                        "{reason:?} (p={:.2} ns={:.2} vad={:.2} {}ms): {}",
+                        ev.avg_token_prob,
+                        ev.no_speech_prob,
+                        ev.vad_mean_prob,
+                        ev.voiced_ms,
+                        out.text.trim()
+                    ),
                 });
                 continue;
             }

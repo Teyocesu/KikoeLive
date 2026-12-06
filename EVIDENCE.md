@@ -322,3 +322,18 @@ say nothing about the 8 GiB M1 (not measured).
 * **CI cross-platform verification (PR #1, GitHub Actions run `47686546956`):**
   * All 5 CI checks passed (`core-tests` on Ubuntu/macOS 15/Windows, `windows-build` CPU with `-MD -O2`, and **`macos-build` on `macos-26`** compiling `kikoe-capture` ScreenCaptureKit + `kikoe-mt --features metal` + `kikoe-live --features metal` for the first time) [test].
 * **Automated tests & build:** `cargo test -p kikoe-core -p kikoe-eval` (**49/49 pass** incl. new glossary sanitization/prompt test), `cargo test -p kikoe-live --lib --features cuda` (**3/3 pass**), `app` `npm run build` (**pass**, zero `devPreview` in `dist/`), portable CUDA build `scripts/package-windows.ps1` (**pass**, `KikoeLive.exe` 60.2 MB, 0 warnings) [test] + [run].
+
+## 13. First real Japanese stream capture & filter hardening (2026-12-06, Windows RTX 4050) — [run] + [test]
+Captured live Japanese stream audio playing in Google Chrome via WASAPI loopback (`Headset (EarPods)`) with mid-stream EN→ES switching (`kikoe-eval live`, CUDA `large-v3-turbo-q5_0` + `Qwen3.5-4B-Q4_K_M`).
+* **Defects discovered on real stream audio (Run #1, 75 s, 21 segments, 0 dropped WASAPI packets, Stop 347 ms):**
+  1. Whisper hallucinated `"ご視聴ありがとうございました"` 5 times on short noise/BGM bursts; 2 of them (`seg 3` at `512 ms`, `seg 9` at `480 ms`) slipped past `TranscriptFilter` because `whisper.cpp` reported `no_speech_prob = 0.0` and high token probability (`0.82–0.91`) on clips physically too short for a 13-character phrase.
+  2. `LowConfidence` previously required `no_speech_prob > 0.6 && avg_token_prob < 0.4`, which rarely fired when `no_speech_prob == 0.0`, allowing garbled phonetic ASR (`"てぺこりやさいまし"`) to reach MT.
+  3. `kikoe-eval live` printed `n/a` for `speech start/end -> subtitle` latency whenever no `--truth` JSONL file was supplied (always the case on real live streams).
+* **Fixes (`crates/kikoe-core/src/filters.rs`, `pipeline.rs`, `crates/kikoe-eval/src/metrics.rs`):**
+  * Added an acoustically grounded minimum-duration check (`voiced_ms < (bare_chars * 80).clamp(500, 1100)`) and expanded Japanese + English closing hallucination phrases while keeping genuine, normally-paced sign-offs intact.
+  * Fixed `LowConfidence` to gate very low `avg_token_prob` (`< 0.35`, or `< 0.50` on short noisy clips) directly without depending solely on `no_speech_prob`, and logged filter evidence (`p`, `ns`, `vad`, `ms`) on dropped events.
+  * Fixed `pipeline_markdown` to fall back to `PipelineStats.latency` when `--truth` is absent.
+* **Verification on live stream (Run #2, 60 s, `30 s EN → 30 s ES`, 15 segments, 0 dropped WASAPI packets, Stop 240 ms) — [run]:**
+  * **6 / 6 (100%)** hallucinated `"ご視聴ありがとうございました"` clips (`256–352 ms`, `p = 0.82–0.91`, `ns = 0.00`, `vad = 0.47–0.72`) caught and dropped — **0 reached subtitles** (`seg 2` and `seg 8` would both have slipped through before the fix).
+  * **Real-stream latency (`speech end -> subtitle`):** EN median **1,232 ms** (incl. cold worker load on `seg 1`), ES median **914 ms** / p95 **1,238 ms**; MT median **332 ms** (EN) / **293 ms** (ES); **0** stale-language publications after the live switch.
+* **Automated tests & build:** `cargo test -p kikoe-core -p kikoe-eval` (**50/50 pass** incl. new impossible-duration & low-token-confidence regression tests), `cargo test -p kikoe-live --lib --features cuda` (**3/3 pass**), portable CUDA build (`scripts/package-windows.ps1`) — **pass** [test] + [run].
