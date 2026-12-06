@@ -23,9 +23,10 @@ jobs:
   windows-build:
     runs-on: windows-latest
     env:
-      # Workaround for whisper-rs-sys 0.15 + cmake-rs wiping /O2 on MSVC release builds
-      CMAKE_C_FLAGS_RELEASE: "/MD /O2 /Ob2 /DNDEBUG"
-      CMAKE_CXX_FLAGS_RELEASE: "/MD /O2 /Ob2 /DNDEBUG /utf-8"
+      # Workaround for whisper-rs-sys 0.15 + cmake-rs wiping /O2 on MSVC release builds.
+      # Use `-` instead of `/` so Git Bash (MSYS2) never rewrites `/MD` to `C:/Program Files/Git/MD`.
+      CMAKE_C_FLAGS_RELEASE: "-MD -O2 -Ob2 -DNDEBUG"
+      CMAKE_CXX_FLAGS_RELEASE: "-MD -O2 -Ob2 -DNDEBUG -utf-8"
       GGML_LLAMAFILE: "ON"
     steps:
       - uses: actions/checkout@v4
