@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -31,8 +31,8 @@ use crate::queue::{DropOldestQueue, Pop};
 use crate::resample::Resampler;
 use crate::segmenter::{Segmenter, SegmenterConfig, SegmenterStats, SpeechSegment, Vad};
 use crate::translate::{
-    ContextWindow, PromptStyle, RenderedPrompt, Route, check_plausible, render_assisted_prompt, render_prompt, sanitize_output,
-    stop_strings,
+    ContextWindow, GlossaryEntry, PromptStyle, RenderedPrompt, Route, check_plausible,
+    render_assisted_prompt_with_glossary, render_prompt_with_glossary, sanitize_glossary, sanitize_output, stop_strings,
 };
 
 // ---------------------------------------------------------------------------
@@ -117,6 +117,9 @@ pub struct PipelineConfig {
     pub drop_stale: bool,
     /// How Spanish subtitles are produced (English always goes direct).
     pub spanish_route: Route,
+    /// Optional user-defined creator/game glossary entries (applied live).
+    #[serde(default)]
+    pub glossary: Vec<GlossaryEntry>,
 }
 
 impl Default for PipelineConfig {
@@ -132,6 +135,7 @@ impl Default for PipelineConfig {
             stats_interval_ms: 1_000,
             drop_stale: true,
             spanish_route: crate::models::DEFAULT_SPANISH_ROUTE,
+            glossary: Vec::new(),
         }
     }
 }
@@ -232,6 +236,7 @@ struct Shared {
     mt_q: DropOldestQueue<MtJob>,
     coordinator: Mutex<SubtitleCoordinator>,
     context: Mutex<ContextWindow>,
+    glossary: RwLock<Vec<GlossaryEntry>>,
     latency: Mutex<LatencyBook>,
     counters: Mutex<Counters>,
     published: Mutex<VecDeque<(u64, TargetLanguage, u64)>>,
@@ -339,6 +344,7 @@ impl PipelineHandle {
             mt_q: DropOldestQueue::new(cfg.mt_queue.max(1)),
             coordinator: Mutex::new(SubtitleCoordinator::new()),
             context: Mutex::new(ContextWindow::new(cfg.context_lines, cfg.context_gap_ms)),
+            glossary: RwLock::new(sanitize_glossary(&cfg.glossary)),
             latency: Mutex::new(LatencyBook::default()),
             counters: Mutex::new(Counters::default()),
             published: Mutex::new(VecDeque::new()),
@@ -386,6 +392,11 @@ impl PipelineHandle {
 
     pub fn stats(&self) -> PipelineStats {
         collect_stats(&self.shared)
+    }
+
+    /// Update the user glossary while running; takes effect on the next translated line.
+    pub fn set_glossary(&self, entries: Vec<GlossaryEntry>) {
+        *self.shared.glossary.write().unwrap() = sanitize_glossary(&entries);
     }
 
     /// Stop everything and release the capture. Pending work is discarded.
@@ -729,9 +740,10 @@ fn translate_job(
             return;
         }
         let style = t.prompt_style(lang);
+        let glossary = s.glossary.read().unwrap().clone();
         timing.mt_start_ns = s.clock.now_ns();
         let cancel = CancelFlags { stop: &s.stop, switch };
-        let res = translate_line(t, style, lang, s.cfg.spanish_route, &context, &ja, &cancel);
+        let res = translate_line_with_glossary(t, style, lang, s.cfg.spanish_route, &context, &ja, &glossary, &cancel);
         timing.mt_end_ns = s.clock.now_ns();
         if s.stopping() {
             return;
@@ -823,13 +835,26 @@ pub fn translate_line(
     ja: &str,
     cancel: &CancelFlags<'_>,
 ) -> Result<TranslationOutput, TranslateError> {
+    translate_line_with_glossary(t, style, lang, spanish_route, context, ja, &[], cancel)
+}
+
+pub fn translate_line_with_glossary(
+    t: &mut dyn TranslationEngine,
+    style: PromptStyle,
+    lang: TargetLanguage,
+    spanish_route: Route,
+    context: &[String],
+    ja: &str,
+    glossary: &[GlossaryEntry],
+    cancel: &CancelFlags<'_>,
+) -> Result<TranslationOutput, TranslateError> {
     if lang == TargetLanguage::Es && spanish_route == Route::EnglishAssisted {
-        return translate_assisted(t, style, context, ja, cancel);
+        return translate_assisted_with_glossary(t, style, context, ja, glossary, cancel);
     }
-    let out = t.translate(&render_prompt(style, lang, context, ja), &stop_strings(style), cancel)?;
+    let out = t.translate(&render_prompt_with_glossary(style, lang, context, ja, glossary), &stop_strings(style), cancel)?;
     let plausible = sanitize_output(&out.raw).is_ok_and(|x| check_plausible(ja, &x).is_ok());
     if !plausible && lang == TargetLanguage::Es {
-        let mut retry = translate_assisted(t, style, context, ja, cancel)?;
+        let mut retry = translate_assisted_with_glossary(t, style, context, ja, glossary, cancel)?;
         retry.prompt_ms += out.prompt_ms;
         retry.generate_ms += out.generate_ms;
         return Ok(retry);
@@ -847,11 +872,22 @@ pub fn translate_assisted(
     ja: &str,
     cancel: &CancelFlags<'_>,
 ) -> Result<TranslationOutput, TranslateError> {
+    translate_assisted_with_glossary(t, style, context, ja, &[], cancel)
+}
+
+pub fn translate_assisted_with_glossary(
+    t: &mut dyn TranslationEngine,
+    style: PromptStyle,
+    context: &[String],
+    ja: &str,
+    glossary: &[GlossaryEntry],
+    cancel: &CancelFlags<'_>,
+) -> Result<TranslationOutput, TranslateError> {
     let stop = stop_strings(style);
-    let draft = t.translate(&render_prompt(style, TargetLanguage::En, context, ja), &stop, cancel)?;
+    let draft = t.translate(&render_prompt_with_glossary(style, TargetLanguage::En, context, ja, glossary), &stop, cancel)?;
     let prompt = match sanitize_output(&draft.raw) {
-        Ok(d) => render_assisted_prompt(style, TargetLanguage::Es, context, ja, &d),
-        Err(_) => render_prompt(style, TargetLanguage::Es, context, ja),
+        Ok(d) => render_assisted_prompt_with_glossary(style, TargetLanguage::Es, context, ja, &d, glossary),
+        Err(_) => render_prompt_with_glossary(style, TargetLanguage::Es, context, ja, glossary),
     };
     let mut out = t.translate(&prompt, &stop, cancel)?;
     out.prompt_tokens += draft.prompt_tokens;

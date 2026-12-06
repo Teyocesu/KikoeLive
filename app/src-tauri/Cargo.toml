@@ -23,8 +23,9 @@ kikoe-core.workspace = true
 kikoe-asr.workspace = true
 kikoe-capture.workspace = true
 # macos-private-api: required for a transparent overlay window on macOS (no-op elsewhere)
-tauri = { version = "2.12", features = ["macos-private-api"] }
+tauri = { version = "2.12", features = ["macos-private-api", "tray-icon"] }
 tauri-plugin-dialog = "2.8"
+tauri-plugin-global-shortcut = "2.4"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

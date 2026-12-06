@@ -12,7 +12,7 @@ by the user from the pinned sources listed here and verified by SHA-256.
 | ggml | MIT | tensor runtime inside both |
 
 ## Application frameworks
-Tauri 2.12 and `tauri-plugin-dialog` 2.8 (Apache-2.0 OR MIT), React 19 (MIT),
+Tauri 2.12, `tauri-plugin-dialog` 2.8, and `tauri-plugin-global-shortcut` 2.4 (Apache-2.0 OR MIT), React 19 (MIT),
 Vite 8 (MIT, build-time only), `windows` 0.62 (MIT OR Apache-2.0),
 `screencapturekit` 11 (MIT OR Apache-2.0), reqwest / native-tls, serde, sha2,
 crossbeam, hound (Apache-2.0), dirs, log, env_logger, anyhow, thiserror.

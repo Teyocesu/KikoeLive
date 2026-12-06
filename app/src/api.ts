@@ -9,6 +9,7 @@ export type Phase = "idle" | "loading" | "waiting_permission" | "running" | "sto
 export type PipelineState = "starting" | "listening" | "processing" | "falling_behind" | "recovering" | "stopped" | "failed";
 
 export interface OverlaySettings { visible: boolean; opacity: number; font_size: number; click_through: boolean }
+export interface GlossaryEntry { source: string; target: string }
 export interface Settings {
   target_language: Lang;
   show_japanese: boolean;
@@ -16,6 +17,7 @@ export interface Settings {
   asr_model: string;
   use_gpu: boolean;
   overlay: OverlaySettings;
+  glossary: GlossaryEntry[];
 }
 export interface ModelState {
   id: string;
@@ -113,7 +115,7 @@ export const api = {
     const p = getPreview();
     return p ? (await p).devPreviewApi.setLanguage(lang) : invoke<number>("set_language", { lang });
   },
-  updateSettings: async (patch: Partial<{ show_japanese: boolean; source_id: string | null; use_gpu: boolean; asr_model: string; overlay: OverlaySettings }>): Promise<Settings> => {
+  updateSettings: async (patch: Partial<{ show_japanese: boolean; source_id: string | null; use_gpu: boolean; asr_model: string; overlay: OverlaySettings; glossary: GlossaryEntry[] }>): Promise<Settings> => {
     const p = getPreview();
     return p ? (await p).devPreviewApi.updateSettings(patch) : invoke<Settings>("update_settings", { patch });
   },
