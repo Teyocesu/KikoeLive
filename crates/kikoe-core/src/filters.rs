@@ -51,9 +51,6 @@ const HALLUCINATION_PHRASES: &[&str] = &[
     "チャンネル登録をお願いします",
     "チャンネル登録よろしくお願いします",
     "高評価とチャンネル登録",
-    "お疲れ様でした",
-    "お疲れさまでした",
-    "ありがとうございました",
     "字幕は自動生成されています",
     "字幕作成",
     "提供",
@@ -295,6 +292,10 @@ mod tests {
             f.check("Thank you for watching!", &fast_halluc, 0, 480),
             FilterVerdict::Drop(DropReason::LikelyHallucination)
         );
+        // Real quick streamer thank-yous must NOT be false-positived as closing hallucinations.
+        let quick_real = AsrEvidence { voiced_ms: 800, ..strong() };
+        assert_eq!(f.check("スパチャありがとうございました！", &quick_real, 2000, 2800), FilterVerdict::Keep);
+        assert_eq!(f.check("お疲れ様でした！", &quick_real, 4000, 4800), FilterVerdict::Keep);
     }
 
     #[test]
