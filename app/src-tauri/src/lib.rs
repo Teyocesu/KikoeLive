@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::models::ModelState;
-use crate::settings::{OverlaySettings, Settings};
+use crate::settings::{LogicalRect, OverlaySettings, Settings};
 
 const EVT_PIPELINE: &str = "kikoe://pipeline";
 const EVT_APP: &str = "kikoe://app";
@@ -57,8 +57,10 @@ struct Inner {
     phase: Phase,
     detail: Option<String>,
     pipeline: Option<PipelineHandle>,
+    start_cancel: Option<Arc<AtomicBool>>,
     downloads: HashMap<String, Arc<AtomicBool>>,
     verifying: HashMap<String, Arc<AtomicBool>>,
+    bounds_save_pending: Arc<AtomicBool>,
 }
 
 pub struct AppState {
@@ -180,13 +182,15 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, patch: SettingsPa
             }
             g.settings.asr_model = id;
         }
-        if let Some(mut o) = patch.overlay {
-            o.opacity = o.opacity.clamp(0.0, 1.0);
-            o.font_size = o.font_size.clamp(14, 72);
+        if let Some(o) = patch.overlay {
+            g.settings.overlay.visible = o.visible;
+            g.settings.overlay.opacity = o.opacity.clamp(0.0, 1.0);
+            g.settings.overlay.font_size = o.font_size.clamp(14, 72);
+            g.settings.overlay.click_through = o.click_through;
             if let Some(w) = app.get_webview_window("overlay") {
-                let _ = if o.visible { w.show() } else { w.hide() };
+                let _ = w.set_ignore_cursor_events(g.settings.overlay.click_through);
+                let _ = if g.settings.overlay.visible { w.show() } else { w.hide() };
             }
-            g.settings.overlay = o;
         }
         g.settings.save()?;
         g.settings.clone()
@@ -198,14 +202,20 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, patch: SettingsPa
 #[tauri::command]
 fn reset_overlay_position(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let w = app.get_webview_window("overlay").ok_or("overlay window missing")?;
-    // Reset is also the recovery path for a hidden or lost overlay: make it visible in settings too.
+    // Reset is also the recovery path for a hidden, locked, or off-screen overlay.
     let settings = {
         let mut g = state.inner.lock().unwrap();
         g.settings.overlay.visible = true;
+        g.settings.overlay.click_through = false;
+        g.settings.overlay.x = None;
+        g.settings.overlay.y = None;
+        g.settings.overlay.width = None;
+        g.settings.overlay.height = None;
         let _ = g.settings.save();
         g.settings.clone()
     };
     emit_app(&app, AppEvent::Settings { settings });
+    let _ = w.set_ignore_cursor_events(false);
     let _ = w.set_size(tauri::LogicalSize::new(900.0, 150.0));
     if let Ok(Some(m)) = w.primary_monitor() {
         let scale = m.scale_factor();
@@ -215,6 +225,58 @@ fn reset_overlay_position(app: AppHandle, state: State<'_, AppState>) -> Result<
     }
     w.show().map_err(|e| e.to_string())?;
     w.set_always_on_top(true).map_err(|e| e.to_string())
+}
+
+fn restore_overlay_bounds(w: &tauri::WebviewWindow, overlay: &OverlaySettings) {
+    let Ok(monitors) = w.available_monitors() else { return };
+    let rects: Vec<LogicalRect> = monitors
+        .into_iter()
+        .map(|m| {
+            let scale = m.scale_factor();
+            let pos = m.position().to_logical::<f64>(scale);
+            let size = m.size().to_logical::<f64>(scale);
+            LogicalRect { x: pos.x, y: pos.y, width: size.width, height: size.height }
+        })
+        .collect();
+    if let Some(b) = overlay.validated_bounds(&rects) {
+        let _ = w.set_size(tauri::LogicalSize::new(b.width, b.height));
+        let _ = w.set_position(tauri::LogicalPosition::new(b.x, b.y));
+    }
+}
+
+fn record_overlay_bounds(window: &tauri::Window) {
+    // Ignore hidden, minimized, or Windows offscreen-minimized (-32000) coordinates.
+    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let Ok(scale) = window.scale_factor() else { return };
+    let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) else { return };
+    let lpos = pos.to_logical::<f64>(scale);
+    let lsize = size.to_logical::<f64>(scale);
+    if lsize.width < 320.0 || lsize.height < 80.0 || lpos.x <= -10_000.0 || lpos.y <= -10_000.0 {
+        return;
+    }
+    let app = window.app_handle().clone();
+    let st = app.state::<AppState>();
+    let pending = {
+        let mut g = st.inner.lock().unwrap();
+        g.settings.overlay.x = Some(lpos.x.round());
+        g.settings.overlay.y = Some(lpos.y.round());
+        g.settings.overlay.width = Some(lsize.width.round());
+        g.settings.overlay.height = Some(lsize.height.round());
+        g.bounds_save_pending.clone()
+    };
+    // Debounce disk writes during continuous dragging/resizing to one flush per 400 ms,
+    // serialized under the state mutex so concurrent saves never collide on settings.json.tmp.
+    if pending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            pending.store(false, Ordering::Release);
+            let st = app.state::<AppState>();
+            let g = st.inner.lock().unwrap();
+            let _ = g.settings.save();
+        });
+    }
 }
 
 #[tauri::command]
@@ -273,7 +335,11 @@ fn download_model(app: AppHandle, state: State<'_, AppState>, id: String) -> Res
 
 #[tauri::command]
 fn cancel_download(state: State<'_, AppState>, id: String) {
-    if let Some(c) = state.inner.lock().unwrap().downloads.get(&id) {
+    let g = state.inner.lock().unwrap();
+    if let Some(c) = g.downloads.get(&id) {
+        c.store(true, Ordering::Release);
+    }
+    if let Some(c) = g.verifying.get(&id) {
         c.store(true, Ordering::Release);
     }
 }
@@ -321,6 +387,7 @@ fn start_verification(app: AppHandle, state: &AppState, spec: &'static kikoe_cor
                 let _ = g.settings.save();
                 ("done", None)
             }
+            Err(_) if cancel.load(Ordering::Acquire) => ("cancelled", None),
             Err(e) => ("failed", Some(format!("{}: {e}", spec.display_name))),
         };
         st.inner.lock().unwrap().verifying.remove(spec.id);
@@ -333,29 +400,58 @@ fn start_verification(app: AppHandle, state: &AppState, spec: &'static kikoe_cor
 
 #[tauri::command]
 fn start(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut g = state.inner.lock().unwrap();
         if g.pipeline.is_some() || matches!(g.phase, Phase::Loading | Phase::Stopping) {
             return Err("already running".into());
         }
         g.phase = Phase::Loading;
+        g.start_cancel = Some(cancel.clone());
     }
     std::thread::Builder::new()
         .name("kikoe-start".into())
         .spawn(move || {
-            if let Err((phase, msg)) = start_session(&app) {
-                set_phase(&app, phase, Some(msg));
+            let res = start_session(&app, &cancel);
+            {
+                let st = app.state::<AppState>();
+                let mut g = st.inner.lock().unwrap();
+                if g.start_cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {
+                    g.start_cancel = None;
+                }
+            }
+            if let Err((phase, msg)) = res {
+                if !cancel.load(Ordering::Acquire) {
+                    set_phase(&app, phase, Some(msg));
+                }
             }
         })
         .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-fn start_session(app: &AppHandle) -> Result<(), (Phase, String)> {
+fn set_loading(app: &AppHandle, cancel: &AtomicBool, detail: &str) -> bool {
+    let st = app.state::<AppState>();
+    let d = Some(detail.to_string());
+    {
+        let mut g = st.inner.lock().unwrap();
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        g.phase = Phase::Loading;
+        g.detail = d.clone();
+    }
+    emit_app(app, AppEvent::Phase { phase: Phase::Loading, detail: d });
+    true
+}
+
+fn start_session(app: &AppHandle, cancel: &AtomicBool) -> Result<(), (Phase, String)> {
     let st = app.state::<AppState>();
     let settings = st.inner.lock().unwrap().settings.clone();
     let err = |m: String| (Phase::Error, m);
-    set_phase(app, Phase::Loading, Some("Checking models…".into()));
+    if !set_loading(app, cancel, "Checking models…") {
+        return Ok(());
+    }
     let asr_spec = models::spec_for(&settings.asr_model).map_err(err)?;
     let vad_spec = models::spec_for(DEFAULT_VAD_ID).map_err(err)?;
     let mut missing = Vec::new();
@@ -387,7 +483,9 @@ fn start_session(app: &AppHandle) -> Result<(), (Phase, String)> {
         return Err(err(format!("Translation worker not found next to the app ({exe:?}). Reinstall KikoeLive.")));
     }
 
-    set_phase(app, Phase::Loading, Some("Loading speech recognition…".into()));
+    if !set_loading(app, cancel, "Loading speech recognition…") {
+        return Ok(());
+    }
     let asr = WhisperAsr::load(WhisperConfig {
         model_path: asr_path.unwrap(),
         use_gpu: settings.use_gpu,
@@ -396,24 +494,35 @@ fn start_session(app: &AppHandle) -> Result<(), (Phase, String)> {
         initial_prompt: None,
     })
     .map_err(err)?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let vad = SileroVad::load(&vad_path.unwrap(), 16).map_err(err)?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let translator = WorkerTranslator::new(WorkerConfig {
         exe,
         models: worker_models,
         gpu_layers: if settings.use_gpu { 999 } else { 0 },
-        n_ctx: 2048,
+        n_ctx: 1024,
         threads: 0,
         request_timeout: Duration::from_secs(20),
         load_timeout: Duration::from_secs(180),
     });
 
-    set_phase(app, Phase::Loading, Some("Opening system audio…".into()));
+    if !set_loading(app, cancel, "Opening system audio…") {
+        return Ok(());
+    }
     let clock = PipelineClock::new();
     let capture = match kikoe_capture::open_system_capture(settings.source_id.as_deref(), clock) {
         Ok(c) => c,
         Err(CaptureError::PermissionDenied(m)) => return Err((Phase::WaitingPermission, m)),
         Err(e) => return Err(err(e.to_string())),
     };
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let label = capture.source().label.clone();
     let app2 = app.clone();
     let sink: EventSink = Arc::new(move |e: PipelineEvent| {
@@ -430,14 +539,32 @@ fn start_session(app: &AppHandle) -> Result<(), (Phase, String)> {
         st.lang.clone(),
         sink,
     );
-    st.inner.lock().unwrap().pipeline = Some(handle);
+    let aborted = {
+        let mut g = st.inner.lock().unwrap();
+        if cancel.load(Ordering::Acquire) {
+            Some(handle)
+        } else {
+            g.pipeline = Some(handle);
+            None
+        }
+    };
+    if let Some(h) = aborted {
+        let _ = h.stop();
+        return Ok(());
+    }
     set_phase(app, Phase::Running, Some(format!("Listening to {label}")));
     Ok(())
 }
 
 #[tauri::command]
 fn stop(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let handle = state.inner.lock().unwrap().pipeline.take();
+    let handle = {
+        let mut g = state.inner.lock().unwrap();
+        if let Some(c) = g.start_cancel.take() {
+            c.store(true, Ordering::Release);
+        }
+        g.pipeline.take()
+    };
     let Some(handle) = handle else {
         set_phase(&app, Phase::Idle, None);
         return Ok(());
@@ -451,7 +578,15 @@ fn stop(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
 }
 
 fn stop_blocking(app: &AppHandle) {
-    let handle = app.state::<AppState>().inner.lock().unwrap().pipeline.take();
+    let handle = {
+        let st = app.state::<AppState>();
+        let mut g = st.inner.lock().unwrap();
+        if let Some(c) = g.start_cancel.take() {
+            c.store(true, Ordering::Release);
+        }
+        let _ = g.settings.save();
+        g.pipeline.take()
+    };
     if let Some(h) = handle {
         let r = h.stop();
         log::info!("pipeline stopped on exit in {:.0} ms", r.stop_ms);
@@ -475,7 +610,7 @@ pub fn run() {
     kikoe_asr::install_logging();
     let settings = Settings::load();
     let lang = LanguageControl::new(settings.target_language);
-    let overlay_visible = settings.overlay.visible;
+    let overlay_init = settings.overlay.clone();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
@@ -484,8 +619,10 @@ pub fn run() {
                 phase: Phase::Idle,
                 detail: None,
                 pipeline: None,
+                start_cancel: None,
                 downloads: HashMap::new(),
                 verifying: HashMap::new(),
+                bounds_save_pending: Arc::new(AtomicBool::new(false)),
             }),
             lang,
         })
@@ -504,22 +641,40 @@ pub fn run() {
         ])
         .setup(move |app| {
             if let Some(w) = app.get_webview_window("overlay") {
+                restore_overlay_bounds(&w, &overlay_init);
                 let _ = w.set_always_on_top(true);
-                if overlay_visible {
+                let _ = w.set_ignore_cursor_events(overlay_init.click_through);
+                if overlay_init.visible {
                     let _ = w.show();
                 }
             }
             verify_present_models(app.handle());
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { .. } = event {
-                    let app = window.app_handle().clone();
-                    stop_blocking(&app);
-                    app.exit(0);
-                }
+        .on_window_event(|window, event| match (window.label(), event) {
+            ("main", tauri::WindowEvent::CloseRequested { .. }) => {
+                let app = window.app_handle().clone();
+                stop_blocking(&app);
+                app.exit(0);
             }
+            ("overlay", tauri::WindowEvent::CloseRequested { api, .. }) => {
+                // Never destroy the overlay window (e.g. Alt+F4); hide it and keep settings in sync.
+                api.prevent_close();
+                let _ = window.hide();
+                let app = window.app_handle().clone();
+                let st = app.state::<AppState>();
+                let settings = {
+                    let mut g = st.inner.lock().unwrap();
+                    g.settings.overlay.visible = false;
+                    let _ = g.settings.save();
+                    g.settings.clone()
+                };
+                emit_app(&app, AppEvent::Settings { settings });
+            }
+            ("overlay", tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)) => {
+                record_overlay_bounds(window);
+            }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("error while building KikoeLive")

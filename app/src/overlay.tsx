@@ -1,7 +1,10 @@
 import { StrictMode, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ackAfterPaint, api, LANG_LABEL, onApp, onPipeline, type Lang, type Settings } from "./api";
+import {
+  ackAfterPaint, api, isTauriRuntime, LANG_LABEL, onApp, onPipeline,
+  type Lang, type Settings,
+} from "./api";
 import "./overlay.css";
 
 // Two-line subtitle: the newest Japanese line, and the newest translation in the
@@ -17,6 +20,7 @@ function Overlay() {
   const [tr, setTr] = useState<{ seg: number; text: string; lang: Lang } | null>(null);
   const [faded, setFaded] = useState(false);
   const langRef = useRef<Lang>("en");
+  const jaSegRef = useRef(0);
   const shownSeg = useRef(0);
   const fadeTimer = useRef<number | undefined>(undefined);
 
@@ -34,7 +38,7 @@ function Overlay() {
         if (e.kind === "language") { setLang(e.lang); langRef.current = e.lang; }
       }),
       onPipeline((e) => {
-        if (e.kind === "transcript") { setJa({ seg: e.seg_id, text: e.ja }); touch(); }
+        if (e.kind === "transcript") { jaSegRef.current = e.seg_id; setJa({ seg: e.seg_id, text: e.ja }); touch(); }
         if (e.kind === "translation") {
           if (e.lang !== langRef.current || e.seg_id < shownSeg.current) return;
           shownSeg.current = e.seg_id;
@@ -42,32 +46,81 @@ function Overlay() {
           touch();
           ackAfterPaint(e.seg_id, e.lang);
         }
-        if (e.kind === "state" && e.state === "stopped") { setJa(null); setTr(null); shownSeg.current = 0; }
+        if (e.kind === "translation_skipped") {
+          // Never leave an older segment's translation paired with a newer Japanese line.
+          if (e.seg_id === jaSegRef.current && e.seg_id > shownSeg.current) {
+            setTr(null);
+            touch();
+          }
+        }
+        if (e.kind === "state" && e.state === "stopped") {
+          setJa(null); setTr(null); jaSegRef.current = 0; shownSeg.current = 0;
+        }
       }),
     ];
-    return () => { subs.forEach((p) => p.then((u) => u())); };
+    return () => {
+      window.clearTimeout(fadeTimer.current);
+      subs.forEach((p) => p.then((u) => u()));
+    };
   }, []);
 
   if (!settings) return null;
   const o = settings.overlay;
   const stale = tr !== null && tr.lang !== lang;
-  const win = getCurrentWindow();
+  const win = isTauriRuntime() ? getCurrentWindow() : null;
 
   return (
     <div
-      className={`panel ${faded ? "faded" : ""}`}
-      style={{ background: `rgba(12, 14, 24, ${o.opacity})`, fontSize: `${o.font_size}px` }}
-      onMouseDown={(e) => { if (e.button === 0 && (e.target as HTMLElement).dataset.nodrag === undefined) void win.startDragging(); }}
+      className={`panel ${faded ? "faded" : ""} ${o.click_through ? "locked" : ""}`}
+      style={{
+        background: `rgba(14, 15, 18, ${o.opacity})`,
+        fontSize: `${o.font_size}px`,
+      }}
+      onMouseDown={(e) => {
+        if (!o.click_through && win && e.button === 0 && !(e.target as HTMLElement).closest("[data-nodrag]")) {
+          void win.startDragging();
+        }
+      }}
     >
-      {settings.show_japanese && <div className="ja" lang="ja">{ja?.text ?? ""}</div>}
-      <div className={`tr ${stale ? "stale" : ""}`} lang={tr?.lang ?? lang}>
+      {settings.show_japanese && (
+        <div className="ja" lang="ja" key={ja ? `ja-${ja.seg}` : "ja-empty"}>
+          {ja?.text ?? ""}
+        </div>
+      )}
+      <div
+        className={`tr ${stale ? "stale" : ""}`}
+        lang={tr?.lang ?? lang}
+        key={tr ? `tr-${tr.seg}-${tr.lang}` : "tr-empty"}
+      >
         {tr?.text ?? (ja ? "" : <span className="idle">KikoeLive · {LANG_LABEL[lang]}</span>)}
         {stale && <span className="switching" data-nodrag>→ {LANG_LABEL[lang]}</span>}
       </div>
-      <button className="hide" data-nodrag title="Hide overlay (show it again from the main window)"
-        onClick={() => void api.updateSettings({ overlay: { ...o, visible: false } })}>×</button>
-      <div className="grip" data-nodrag title="Resize"
-        onMouseDown={(e) => { e.stopPropagation(); void win.startResizeDragging("SouthEast"); }} />
+
+      {!o.click_through && (
+        <>
+          <button
+            className="hide"
+            data-nodrag
+            title="Hide overlay"
+            aria-label="Hide overlay"
+            onClick={() => void api.updateSettings({ overlay: { ...o, visible: false } })}
+          >
+            <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+              <path d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5" />
+            </svg>
+          </button>
+
+          <div
+            className="grip"
+            data-nodrag
+            title="Resize"
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              if (win) void win.startResizeDragging("SouthEast");
+            }}
+          />
+        </>
+      )}
     </div>
   );
 }

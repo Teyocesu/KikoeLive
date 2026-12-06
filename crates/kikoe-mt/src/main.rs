@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use std::sync::mpsc::{Receiver, channel};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use kikoe_core::protocol::{PROTOCOL_VERSION, WorkerRequest, WorkerResponse, decode_request, encode_line};
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::context::params::LlamaContextParams;
@@ -30,9 +30,10 @@ use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
 const N_BATCH: u32 = 512;
-/// Prompt prefixes kept as sequence-state snapshots (e.g. English, Spanish,
-/// English-assisted Spanish). Least recently used is evicted.
-const PREFIX_CACHE: usize = 4;
+/// Prompt prefixes kept as sequence-state snapshots (English + Spanish).
+/// Hybrid recurrent models (Qwen3.5) store ~53 MB per snapshot, so keeping two
+/// preserves instant EN<->ES switching without holding unused fallback states.
+const PREFIX_CACHE: usize = 2;
 
 fn backend_name() -> &'static str {
     if cfg!(feature = "cuda") {
@@ -148,24 +149,49 @@ fn serve_model(
     // The GPU is shared with whatever else the user runs (games, editors), so free
     // VRAM varies. If the model or its context cannot be placed on the GPU, fall
     // back to the CPU once and say so, instead of failing the session.
+    // Construct the context inside each attempt so a successful GPU load allocates
+    // the context exactly once (never test-allocating and recreating it).
     let mut layers = gpu_layers;
-    let model = loop {
-        let params = LlamaModelParams::default().with_n_gpu_layers(layers);
+    loop {
+        let mut params = LlamaModelParams::default().with_n_gpu_layers(layers);
+        // On discrete CUDA GPUs, mmap faults the whole 3 GB GGUF into host RAM
+        // while uploading to VRAM; reading without mmap keeps host RAM lean.
+        // Keep mmap on Metal (unified memory) and CPU fallback.
+        if cfg!(feature = "cuda") && layers > 0 {
+            params = params.with_use_mmap(false);
+        }
         match LlamaModel::load_from_file(backend, model_path, &params) {
-            Ok(m) => {
-                if layers == 0 || m.new_context(backend, cparams.clone()).is_ok() {
-                    break m;
+            Ok(model) => match model.new_context(backend, cparams.clone()) {
+                Ok(ctx) => {
+                    return run_loaded(
+                        &model, ctx, rx, cancel, model_path, gpu_layers, layers, t0,
+                    );
                 }
-                eprintln!("kikoe-mt: not enough GPU memory for the context; retrying on CPU");
-            }
+                Err(e) if layers > 0 => {
+                    eprintln!("kikoe-mt: not enough GPU memory for the context ({e}); retrying on CPU");
+                }
+                Err(e) => return Err(anyhow!("creating context: {e}")),
+            },
             Err(e) if layers > 0 => eprintln!("kikoe-mt: GPU model load failed ({e}); retrying on CPU"),
             Err(e) => return Err(anyhow!("loading {model_path}: {e}")),
         }
         layers = 0;
-    };
-    let mut ctx = model.new_context(backend, cparams).context("creating context")?;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_loaded(
+    model: &LlamaModel,
+    mut ctx: LlamaContext<'_>,
+    rx: &Receiver<WorkerRequest>,
+    cancel: &AtomicU64,
+    model_path: &str,
+    requested_gpu_layers: u32,
+    layers: u32,
+    t0: Instant,
+) -> Result<Next> {
     let mut description = model.meta_val_str("general.name").unwrap_or_else(|_| "unknown".into());
-    if gpu_layers > 0 && layers == 0 {
+    if requested_gpu_layers > 0 && layers == 0 {
         description.push_str(" (CPU fallback: GPU memory unavailable)");
     }
     send(&WorkerResponse::Loaded {
@@ -178,6 +204,7 @@ fn serve_model(
     });
 
     let mut cache: Vec<PrefixCache> = Vec::new();
+    let mut batch = LlamaBatch::new(N_BATCH as usize, 1);
     loop {
         let req = match rx.recv() {
             Ok(r) => r,
@@ -188,7 +215,7 @@ fn serve_model(
             WorkerRequest::Load { .. } => return Ok(Next::Load(req)),
             WorkerRequest::Cancel { .. } => {}
             WorkerRequest::Translate { id, prefix, suffix, max_tokens, stop } => {
-                match generate(&model, &mut ctx, &mut cache, cancel, id, &prefix, &suffix, max_tokens, &stop) {
+                match generate(model, &mut ctx, &mut batch, &mut cache, cancel, id, &prefix, &suffix, max_tokens, &stop) {
                     Ok(Some(resp)) => send(&resp),
                     Ok(None) => send(&WorkerResponse::Cancelled { id }),
                     Err(e) => {
@@ -219,6 +246,7 @@ fn decode_tokens(ctx: &mut LlamaContext<'_>, batch: &mut LlamaBatch, tokens: &[L
 fn generate(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
+    batch: &mut LlamaBatch,
     cache: &mut Vec<PrefixCache>,
     cancel: &AtomicU64,
     id: u64,
@@ -230,7 +258,9 @@ fn generate(
     let vocab = model.vocab();
     let t_prompt = Instant::now();
     let suffix_tokens = vocab.tokenize(suffix.as_bytes(), false, true);
-    let mut batch = LlamaBatch::new(N_BATCH as usize, 1);
+    if suffix_tokens.is_empty() {
+        return Err(anyhow!("empty prompt suffix"));
+    }
 
     // 1. restore or build the cached prefix
     let mut cached_tokens = 0u32;
@@ -244,7 +274,7 @@ fn generate(
     } else {
         ctx.clear_kv_cache();
         let prefix_tokens = vocab.tokenize(prefix.as_bytes(), true, true);
-        decode_tokens(ctx, &mut batch, &prefix_tokens, 0)?;
+        decode_tokens(ctx, batch, &prefix_tokens, 0)?;
         let state = ctx.state_seq_get(0, LlamaStateSeqFlags::empty()).map_err(|e| anyhow!("saving prefix state: {e:?}"))?;
         if cache.len() >= PREFIX_CACHE {
             cache.remove(0);
@@ -260,13 +290,14 @@ fn generate(
         return Ok(None);
     }
     // 2. evaluate the per-line suffix
-    decode_tokens(ctx, &mut batch, &suffix_tokens, prefix_len)?;
+    decode_tokens(ctx, batch, &suffix_tokens, prefix_len)?;
     let prompt_ms = t_prompt.elapsed().as_secs_f64() * 1000.0;
 
     // 3. greedy decoding (deterministic, no sampling randomness in subtitles)
     let t_gen = Instant::now();
     let mut sampler = LlamaSampler::greedy();
     let mut out_bytes: Vec<u8> = Vec::new();
+    let mut final_text: Option<String> = None;
     let mut pos = total_prompt;
     let mut generated = 0u32;
     let mut finish = "max_tokens";
@@ -285,17 +316,17 @@ fn generate(
         out_bytes.extend(vocab.token_to_piece(token, true, None));
         let text = String::from_utf8_lossy(&out_bytes);
         if let Some(cut) = stop.iter().filter_map(|s| text.find(s.as_str())).min() {
-            out_bytes.truncate(cut);
+            final_text = Some(text[..cut].to_owned());
             finish = "stop_string";
             break;
         }
         batch.clear();
         batch.add(token, pos as i32, &[0], true)?;
-        ctx.decode(&mut batch).map_err(|e| anyhow!("decode failed: {e}"))?;
+        ctx.decode(batch).map_err(|e| anyhow!("decode failed: {e}"))?;
         logits_idx = 0;
         pos += 1;
     }
-    let text = String::from_utf8_lossy(&out_bytes).into_owned();
+    let text = final_text.unwrap_or_else(|| String::from_utf8_lossy(&out_bytes).into_owned());
     Ok(Some(WorkerResponse::Translated {
         id,
         text,

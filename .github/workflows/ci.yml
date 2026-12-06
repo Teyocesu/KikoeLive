@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-14, ubuntu-latest]
+        os: [windows-latest, macos-15, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +22,12 @@ jobs:
 
   windows-build:
     runs-on: windows-latest
+    env:
+      # Workaround for whisper-rs-sys 0.15 + cmake-rs wiping /O2 on MSVC release builds.
+      # Use `-` instead of `/` so Git Bash (MSYS2) never rewrites `/MD` to `C:/Program Files/Git/MD`.
+      CMAKE_C_FLAGS_RELEASE: "-MD -O2 -Ob2 -DNDEBUG"
+      CMAKE_CXX_FLAGS_RELEASE: "-MD -O2 -Ob2 -DNDEBUG -utf-8"
+      GGML_LLAMAFILE: "ON"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -40,7 +46,8 @@ jobs:
           cargo build -p kikoe-live
 
   macos-build:
-    runs-on: macos-14
+    # screencapturekit 11 -> apple-metal 0.10 Swift bridge requires the macOS 26 SDK (Xcode 26).
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

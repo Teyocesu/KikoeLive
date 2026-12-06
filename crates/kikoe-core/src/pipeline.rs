@@ -641,8 +641,11 @@ fn mt_thread(s: Arc<Shared>, mut t: Box<dyn TranslationEngine>) {
         }
         // back off between failed attempts so a broken model does not spin
         if let Some(at) = last_prepare_attempt {
-            if prepared.is_none() && at.elapsed() < Duration::from_secs(2) {
-                std::thread::sleep(Duration::from_secs(2) - at.elapsed());
+            if prepared.is_none() && !s.stopping() {
+                let wait = Duration::from_secs(2).saturating_sub(at.elapsed());
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
             }
         }
         last_prepare_attempt = Some(Instant::now());

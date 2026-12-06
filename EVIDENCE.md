@@ -279,3 +279,32 @@ say nothing about the 8 GiB M1 (not measured).
 | Windows compiled | **PASS** | |
 | Windows physically validated | **PASS** for the items above (this PC is the RTX 4050 target) | §4–6 |
 | Signed installer | **NOT TESTED** (out of scope; NSIS bundling not run) | |
+
+## 10. Follow-up round (2026-12-05, Windows target) — [run] + [test]
+* **Windows Whisper CPU `/O2` root cause & fix (`scripts/dev-env.ps1`, `.github/workflows/ci.yml`):**
+  * Confirmed via MSBuild `.tlog` / `CMakeCache.txt` that `whisper-rs-sys 0.15` + `cmake-rs` wiped `/O2 /Ob2 /DNDEBUG` from `CMAKE_{C,CXX}_FLAGS_RELEASE` in `cargo build --release`, compiling `ggml-cpu` at `-O0` with `GGML_LLAMAFILE=OFF`.
+  * Restoring `/MD /O2 /Ob2 /DNDEBUG` + `GGML_LLAMAFILE=ON` reduced `large-v3-turbo-q5_0` CPU-only transcription on real Japanese TTS (`f1513`, 6.5 s, 8 threads) from **230.5 s → 13.3 s** (CER **0.029**, 1/35; **17.3×** speedup) [run]. Thread sweep on 4 s clip: 4t = 16.6 s, 8t = 12.4 s, 12t = 11.0 s. Verified `/O2 /Ob2 /D NDEBUG /D GGML_USE_LLAMAFILE /D GGML_AVX2` in both CPU-only and CUDA release `.tlog`s [static].
+  * Note: `large-v3-turbo`'s 32-layer encoder remains ~2× slower than real time on laptop CPU alone; GPU is still recommended for live use.
+* **Spanish translation quality (`crates/kikoe-core/src/translate.rs`) — [run] + [test]:**
+  * Reordering the Spanish-only few-shot turns so the final turn is declarative (`Ayer me dormí un poco.`) instead of `"¡Uy!"` eliminated recency-bias bleed of `"¡"` / `"¡Uy!"` into neutral lines, plus a unit-tested sanitizer guard strips stray unpaired leading `¡`/`¿`.
+  * **ja→en** (prompt unchanged): conversational chrF **70.9** (4/88 major errors unchanged), FLEURS chrF **53.0** — 0 regressions [run].
+  * **ja→es**: conversational chrF **57.2 → 57.7**, major errors **6/48 → 3/48** (fixed `c04`, `c13`, `c28`; remaining: `c26`, `c34`, `c35`), FLEURS chrF **42.7** (5/40 major errors unchanged; `f1583` now translates directly in 827 ms without `"¡Uy!"` echo or assisted retry). Total Spanish major errors **11/88 → 8/88 (9.1 %)**; unpaired leading `¡` **5/88 → 0/88** [run] + implementer review.
+  * Rejected experiment (not kept): rewriting the system prompt into Spanish regressed chrF (`55.7` / `42.6`) and introduced `c13` (EN) and `f1556` (ES) regressions.
+* **Tests:** `cargo test -p kikoe-core -p kikoe-eval` — 48/48 pass [test]; `app` `npm run build` (`tsc --noEmit && vite build`) — pass [test].
+
+## 11. Memory, startup & desktop reliability round (2026-12-06, Windows target) — [run] + [test]
+* **`kikoe-mt` memory & startup investigation (`crates/kikoe-mt/src/main.rs`, `app/src-tauri/src/lib.rs`) — [run]:**
+  * Root causes of the 3.4–3.8 GB working set / 4.8 GB private commit (`HANDOFF.md` #4): (1) `serve_model` allocated and dropped a full GPU `LlamaContext` to probe VRAM before allocating it a second time, (2) `use_mmap = true` on discrete CUDA faulted the 3.0 GB GGUF into host RAM Working Set while uploading to VRAM, (3) `n_ctx = 2048` doubled the KV cache beyond the measured max budget (`663` prompt + `91` generated = `754` tokens worst-case on FLEURS), and (4) `PREFIX_CACHE = 4` retained up to four ~53 MB hybrid recurrent snapshots (`212 MB`).
+  * Fix: single context allocation per attempt, reusable `LlamaBatch`, `PREFIX_CACHE = 2` (EN + ES), `n_ctx = 1024`, and `use_mmap(false)` on discrete CUDA (keeping `mmap` on Metal unified memory and CPU fallback).
+  * Measured (`Qwen3.5-4B-Q4_K_M.gguf`, RTX 4050 CUDA, after 2 cached prefixes):
+    * Host Working Set RAM: **3,444.6 MB → 892.9 MB (−2.55 GB / −74.1 %)** [run].
+    * CUDA0 KV buffer: **64.00 MiB → 32.00 MiB (−50 %)** [run].
+    * Worker cold/warm load time: **2,127–3,641 ms → 1,276–1,303 ms (~2× faster)** [run].
+    * Translation parity (`kikoe-eval mt`, conversational EN + ES): **ja→en** chrF **70.9** (median **244 ms** / p95 **353 ms**), **ja→es** chrF **57.7** (median **272 ms** / p95 **389 ms**; `c04`, `c13`, `c28` all preserved) — **0 regressions** [run].
+    * Note on WDDM private commit (`~4.8–5.0 GB`): Windows WDDM mirrors CUDA VRAM allocations (`2,881 MiB` model + `506 MiB` compute + `82 MiB` KV/RS) into the process commit charge; `WorkingSet64` (actual resident host RAM) dropped by 2.55 GB.
+    * Rejected experiment (not kept): lowering `n_ubatch` to 128 or 256 cut CUDA compute VRAM by 254–380 MiB, *but* splitting the ~550-token prefix changed cuBLAS FP accumulation and regressed Spanish `c04`/`c28` back to subject errors (`AGENTS.md` #3: meaning wins).
+* **Desktop & overlay reliability (`app/src-tauri/src/settings.rs`, `app/src-tauri/src/lib.rs`, `app/src/overlay.tsx`, `app/src/main.tsx`) — [test] + [static]:**
+  * Persisted overlay logical position/size across restarts with debounced saves (`400 ms`) and monitor-intersection validation (3 new unit tests in `settings::tests`: restores visible bounds, rejects disconnected-monitor offscreen bounds, rejects degenerate/NaN bounds) [test].
+  * Added native click-through lock (`set_ignore_cursor_events`) to Overlay tab & reset recovery path [static].
+  * Fixed overlay hide-button click bug (`closest("[data-nodrag]")` so clicking `<svg>`/`<path>` does not trigger window drag), fixed `translation_skipped` stale translation pairing on overlay, cleaned up fade timer on unmount, intercepted overlay `CloseRequested` (hide instead of destroying the window), wired `cancel_download` to cancel in-flight SHA-256 verification too, and added a loading-phase cancellation token so Stop/Exit during `Phase::Loading` cannot leave an orphaned pipeline [static].
+* **Automated tests:** `cargo test -p kikoe-core -p kikoe-eval` (**48/48 pass**), `cargo test -p kikoe-live --lib --features cuda` (**3/3 pass**), `app` `npm run build` (`tsc --noEmit && vite build`, zero `devPreview` chunk in production `dist/`) — all pass [test].
