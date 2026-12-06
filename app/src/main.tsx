@@ -391,6 +391,19 @@ function App() {
             </div>
 
             <div className="prop-row">
+              <label htmlFor="ov-lock">Click-through</label>
+              <label className="switch">
+                <input
+                  id="ov-lock"
+                  type="checkbox"
+                  checked={settings.overlay.click_through}
+                  onChange={(e) => void patch({ overlay: { ...settings.overlay, click_through: e.target.checked } })}
+                />
+                <span className="switch-track" />
+              </label>
+            </div>
+
+            <div className="prop-row">
               <label htmlFor="ov-op">Opacity</label>
               <div className="range-wrap">
                 <input

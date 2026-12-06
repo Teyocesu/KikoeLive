@@ -38,7 +38,7 @@ let settings: Settings = {
   source_id: null,
   asr_model: "whisper-large-v3-turbo",
   use_gpu: true,
-  overlay: { visible: true, opacity: 0.8, font_size: 26 },
+  overlay: { visible: true, opacity: 0.8, font_size: 26, click_through: false },
 };
 
 const models: ModelState[] = [
@@ -220,7 +220,7 @@ export const devPreviewApi = {
     return settings;
   },
   async resetOverlay(): Promise<void> {
-    settings = { ...settings, overlay: { ...settings.overlay, visible: true } };
+    settings = { ...settings, overlay: { ...settings.overlay, visible: true, click_through: false } };
     emitApp({ kind: "settings", settings: { ...settings, overlay: { ...settings.overlay } } });
   },
   async rendered(): Promise<void> {},

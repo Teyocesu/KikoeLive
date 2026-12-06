@@ -8,7 +8,7 @@ export type Lang = "en" | "es";
 export type Phase = "idle" | "loading" | "waiting_permission" | "running" | "stopping" | "error";
 export type PipelineState = "starting" | "listening" | "processing" | "falling_behind" | "recovering" | "stopped" | "failed";
 
-export interface OverlaySettings { visible: boolean; opacity: number; font_size: number }
+export interface OverlaySettings { visible: boolean; opacity: number; font_size: number; click_through: boolean }
 export interface Settings {
   target_language: Lang;
   show_japanese: boolean;

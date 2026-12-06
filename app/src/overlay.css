@@ -37,9 +37,13 @@ body.overlay-body {
   opacity: 0;
 }
 
-.panel:hover {
+.panel:hover:not(.locked) {
   opacity: 1;
   border-color: rgba(250, 249, 245, 0.24);
+}
+
+.panel.locked {
+  cursor: default;
 }
 
 .ja {

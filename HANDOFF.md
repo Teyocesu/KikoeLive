@@ -1,7 +1,6 @@
-# HANDOFF.md — current state (2026-11-17)
+# HANDOFF.md — current state (2026-12-06)
 
-Branch `impl/integrated-app` (new history; the GitHub remote was empty and the
-Phase 0/1 repository was not on this machine). Nothing pushed.
+Active branch `feat/memory-and-desktop-reliability` (stacked on pushed branches `ui/frontend-revamp` → `mt/spanish-quality`; `main` untouched).
 
 ## What exists and works (Windows 11, Ryzen 7 7735HS, RTX 4050 — the target PC)
 * **KikoeLive desktop app** (Tauri 2 + React + Rust): main window + floating
@@ -17,8 +16,8 @@ Phase 0/1 repository was not on this machine). Nothing pushed.
   recovered in ≈7 s.
 
 ## Quality status (honest)
-* ja→en: 4/88 lines with a major meaning error on correct Japanese text.
-* ja→es: 11/88 — clearly weaker (person/subject and idiom errors).
+* ja→en: 4/88 lines with a major meaning error on correct Japanese text (conv chrF 70.9, FLEURS 53.0).
+* ja→es: 8/88 (improved from 11/88 via Spanish few-shot ordering + unpaired `¡`/`¿` guard; conv chrF 57.7, FLEURS 42.7; `f1583` direct in 827 ms).
 * Reviewed by the implementer, not a human translator; no real VTuber
   audio was available, so real-stream quality is **unknown**.
 
@@ -26,11 +25,13 @@ Phase 0/1 repository was not on this machine). Nothing pushed.
 1. **macOS untested**: ScreenCaptureKit adapter written against
    `screencapturekit` 11 but never compiled; Metal build never run; M1 memory
    with the 3 GB translator unknown.
-2. **CPU-only Whisper is unusably slow** in this build (≈230 s per utterance) —
-   root cause not found. GPU is required on Windows today.
+2. **CPU-only Whisper fixed (`230.5 s → 13.3 s`, 17.3×)** via MSVC `/O2` + `GGML_LLAMAFILE=ON`
+   in `scripts/dev-env.ps1` and CI; `large-v3-turbo` on CPU alone is still ~2× slower than real time, so GPU remains recommended for live use.
 3. The RTX 4050 here is shared with other heavy GPU apps; with them active the
    translator slowed 4–5× and the overload policy skipped 1 line (EVIDENCE §4).
-4. Translator private memory ≈4.8 GB on Windows/CUDA (not investigated).
+4. **Translator RAM investigated & cut 74 %** (`kikoe-mt.exe` host working set **3.44 GB → 893 MB**,
+   KV cache **64 → 32 MiB**, load time **~2× faster** at **1.28 s** via single context allocation,
+   `n_ctx=1024`, `PREFIX_CACHE=2`, and `use_mmap(false)` on discrete CUDA; WDDM private commit still mirrors VRAM at ~4.8–5.0 GB).
 5. whisper-rs 0.16 `set_abort_callback_safe` is unsound (worked around).
 
 ## How to run

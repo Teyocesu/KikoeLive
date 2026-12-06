@@ -120,7 +120,7 @@ fn worker(a: &Args, mt_model: &str) -> Result<WorkerTranslator> {
         exe,
         models,
         gpu_layers: a.num("gpu-layers", 999),
-        n_ctx: 2048,
+        n_ctx: a.num("n-ctx", 1024),
         threads: a.num("threads", 0),
         request_timeout: Duration::from_secs(30),
         load_timeout: Duration::from_secs(180),
