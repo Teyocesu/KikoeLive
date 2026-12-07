@@ -6,7 +6,7 @@
 //! a switch. A switch also raises a cancel flag the translation worker polls.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -63,45 +63,55 @@ impl TargetLanguage {
 
 #[derive(Debug)]
 pub struct LanguageControl {
-    lang: AtomicU8,
-    epoch: AtomicU64,
+    /// Packed `(epoch << 1) | lang_bit` so `(language, epoch)` is updated and
+    /// read in a single atomic operation with zero tearing.
+    packed: AtomicU64,
     switch_cancel: Arc<AtomicBool>,
 }
 
 impl LanguageControl {
+    fn pack(lang: TargetLanguage, epoch: u64) -> u64 {
+        (epoch << 1) | u64::from(lang.to_u8() & 1)
+    }
+
+    fn unpack(v: u64) -> (TargetLanguage, u64) {
+        (TargetLanguage::from_u8((v & 1) as u8), v >> 1)
+    }
+
     pub fn new(initial: TargetLanguage) -> Arc<Self> {
         Arc::new(Self {
-            lang: AtomicU8::new(initial.to_u8()),
-            epoch: AtomicU64::new(1),
+            packed: AtomicU64::new(Self::pack(initial, 1)),
             switch_cancel: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    /// Current (language, epoch). Read both through this to get a consistent pair.
+    /// Current `(language, epoch)` read atomically without tearing.
     pub fn current(&self) -> (TargetLanguage, u64) {
-        loop {
-            let e1 = self.epoch.load(Ordering::Acquire);
-            let l = TargetLanguage::from_u8(self.lang.load(Ordering::Acquire));
-            let e2 = self.epoch.load(Ordering::Acquire);
-            if e1 == e2 {
-                return (l, e1);
-            }
-        }
+        Self::unpack(self.packed.load(Ordering::Acquire))
     }
 
     pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
+        self.packed.load(Ordering::Acquire) >> 1
     }
 
     /// Select a language. Returns the new epoch, or `None` if it was already selected.
     pub fn set(&self, lang: TargetLanguage) -> Option<u64> {
-        let prev = self.lang.swap(lang.to_u8(), Ordering::AcqRel);
-        if prev == lang.to_u8() {
-            return None;
+        let mut cur = self.packed.load(Ordering::Acquire);
+        loop {
+            let (cur_lang, cur_epoch) = Self::unpack(cur);
+            if cur_lang == lang {
+                return None;
+            }
+            let next_epoch = cur_epoch + 1;
+            let next = Self::pack(lang, next_epoch);
+            match self.packed.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.switch_cancel.store(true, Ordering::Release);
+                    return Some(next_epoch);
+                }
+                Err(actual) => cur = actual,
+            }
         }
-        let e = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        self.switch_cancel.store(true, Ordering::Release);
-        Some(e)
     }
 
     /// Flag polled by an in-flight translation; set on every switch.
@@ -166,6 +176,28 @@ mod tests {
         assert!(e1 > e0);
         assert!(c.switch_cancel_flag().load(Ordering::Acquire));
         assert_eq!(c.current(), (TargetLanguage::Es, e1));
+    }
+
+    #[test]
+    fn concurrent_switch_never_tears_language_and_epoch() {
+        // Starting at (En, 1), alternating switches must keep odd epochs = En and even epochs = Es.
+        let c = LanguageControl::new(TargetLanguage::En);
+        let done = Arc::new(AtomicBool::new(false));
+        let c_reader = c.clone();
+        let done_reader = done.clone();
+        let reader = std::thread::spawn(move || {
+            while !done_reader.load(Ordering::Acquire) {
+                let (l, e) = c_reader.current();
+                let expected = if e % 2 == 1 { TargetLanguage::En } else { TargetLanguage::Es };
+                assert_eq!(l, expected, "torn (lang, epoch) observed: ({l:?}, {e})");
+            }
+        });
+        for i in 0..20_000 {
+            let next = if i % 2 == 0 { TargetLanguage::Es } else { TargetLanguage::En };
+            assert!(c.set(next).is_some());
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
     }
 
     #[test]

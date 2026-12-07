@@ -617,7 +617,9 @@ fn stop_inner(app: AppHandle) -> Result<(), String> {
         let state = app.state::<AppState>();
         let mut g = state.inner.lock().unwrap();
         let h = g.pipeline.take();
-        let (sid, ev) = g.session.begin_stop(h.is_some());
+        let Some((sid, ev)) = g.session.begin_stop(h.is_some()) else {
+            return Ok(());
+        };
         emit_phase(&app, ev);
         (h, sid)
     };

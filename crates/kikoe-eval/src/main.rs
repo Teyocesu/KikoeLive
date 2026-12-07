@@ -394,12 +394,22 @@ fn run_pipeline(
         let el = start.elapsed().as_secs_f64();
         while next_switch < switches.len() && el >= switches[next_switch].0 {
             let (_, l) = switches[next_switch];
-            let e = lang.set(l);
+            let e = {
+                // Record the switch in the event log atomically with `lang.set(l)` so
+                // chronological stale-language analysis matches exact causal order.
+                let mut g = log.lock().unwrap();
+                let e = lang.set(l);
+                let detail = match e {
+                    Some(ep) => format!("LANGUAGE_SWITCH {} {ep}", l.code()),
+                    None => format!("LANGUAGE_SWITCH {}", l.code()),
+                };
+                g.push(Logged {
+                    t_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    event: PipelineEvent::State { state: kikoe_core::pipeline::PipelineState::Processing, detail: Some(detail) },
+                });
+                e
+            };
             eprintln!("switch to {} at {:.1}s (epoch {:?})", l.code(), el, e);
-            log.lock().unwrap().push(Logged {
-                t_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                event: PipelineEvent::State { state: kikoe_core::pipeline::PipelineState::Processing, detail: Some(format!("LANGUAGE_SWITCH {}", l.code())) },
-            });
             next_switch += 1;
         }
         if (drain && handle.is_drained()) || el > max_secs {

@@ -129,7 +129,12 @@ impl SessionMachine {
     }
 
     /// Begin stopping the active pipeline and/or cancelling an in-flight load.
-    pub fn begin_stop(&mut self, took_pipeline: bool) -> (u64, PhaseNotice) {
+    /// Returns `None` when a stop is already in progress so a repeated `Stop`
+    /// cannot bump `session_id` and prevent the active teardown from reaching `Idle`.
+    pub fn begin_stop(&mut self, took_pipeline: bool) -> Option<(u64, PhaseNotice)> {
+        if self.phase == Phase::Stopping || (self.stop_pending && !took_pipeline) {
+            return None;
+        }
         self.session_id += 1;
         let sid = self.session_id;
         if let Some(c) = self.start_cancel.take() {
@@ -145,7 +150,7 @@ impl SessionMachine {
         };
         self.phase = next;
         self.detail = None;
-        (sid, (next, None))
+        Some((sid, (next, None)))
     }
 
     /// Called when the background `handle.stop()` thread finishes.
@@ -190,7 +195,7 @@ mod tests {
         assert_eq!(m.finish_start_thread(&cancel, true), None);
         assert_eq!(m.phase(), Phase::Running);
 
-        let (stop_sid, ev) = m.begin_stop(true);
+        let (stop_sid, ev) = m.begin_stop(true).unwrap();
         assert_eq!(ev, (Phase::Stopping, None));
         assert!(m.begin_start(false).is_err(), "cannot restart while stopping");
 
@@ -207,7 +212,7 @@ mod tests {
         let (sid, cancel, _) = m.begin_start(false).unwrap();
 
         // User clicks Stop while Whisper is still loading.
-        let (_stop_sid, ev) = m.begin_stop(false);
+        let (_stop_sid, ev) = m.begin_stop(false).unwrap();
         assert_eq!(ev, (Phase::Stopping, None));
         assert!(cancel.load(Ordering::Acquire));
 
@@ -233,7 +238,7 @@ mod tests {
         let (sid, cancel, _) = m.begin_start(false).unwrap();
         assert!(m.commit_running(sid, &cancel, Some("Listening".into())).is_some());
 
-        let (stop_sid, ev) = m.begin_stop(true);
+        let (stop_sid, ev) = m.begin_stop(true).unwrap();
         assert_eq!(ev, (Phase::Stopping, None));
         assert_eq!(m.finish_start_thread(&cancel, false), None, "stop thread still draining");
         assert_eq!(m.phase(), Phase::Stopping);
@@ -247,7 +252,7 @@ mod tests {
         let (sid2, cancel2, _) = m2.begin_start(false).unwrap();
         assert!(m2.commit_running(sid2, &cancel2, Some("Listening".into())).is_some());
 
-        let (stop_sid2, _) = m2.begin_stop(true);
+        let (stop_sid2, _) = m2.begin_stop(true).unwrap();
         assert_eq!(m2.finish_stop_thread(stop_sid2, false, Some("Stopped".into())), None, "start thread not exited yet");
         assert_eq!(m2.phase(), Phase::Stopping);
         assert_eq!(m2.finish_start_thread(&cancel2, false), Some((Phase::Idle, None)));
@@ -285,8 +290,39 @@ mod tests {
     #[test]
     fn stop_while_idle_is_idempotent() {
         let mut m = SessionMachine::new();
-        let (_sid, ev) = m.begin_stop(false);
+        let (_sid, ev) = m.begin_stop(false).unwrap();
         assert_eq!(ev, (Phase::Idle, None));
         assert_eq!(m.phase(), Phase::Idle);
+    }
+
+    #[test]
+    fn repeated_stop_during_stopping_does_not_wedge_app() {
+        // Case A: double Stop while stopping an active pipeline.
+        let mut m = SessionMachine::new();
+        let (sid, cancel, _) = m.begin_start(false).unwrap();
+        assert!(m.commit_running(sid, &cancel, Some("Listening".into())).is_some());
+        assert_eq!(m.finish_start_thread(&cancel, true), None);
+
+        let (stop_sid, ev) = m.begin_stop(true).unwrap();
+        assert_eq!(ev, (Phase::Stopping, None));
+        // Second Stop arrives while first stop thread is still draining: must be a no-op.
+        assert_eq!(m.begin_stop(false), None);
+        assert_eq!(m.phase(), Phase::Stopping);
+
+        // First stop thread completes and MUST still match stop_sid and return to Idle.
+        assert_eq!(
+            m.finish_stop_thread(stop_sid, false, Some("Stopped in 90 ms".into())),
+            Some((Phase::Idle, Some("Stopped in 90 ms".into())))
+        );
+        assert_eq!(m.phase(), Phase::Idle);
+        assert!(m.begin_start(false).is_ok(), "Start must be unlocked again");
+
+        // Case B: double Stop while cancelling an in-flight load.
+        let mut m2 = SessionMachine::new();
+        let (_sid2, cancel2, _) = m2.begin_start(false).unwrap();
+        assert!(m2.begin_stop(false).is_some());
+        assert_eq!(m2.begin_stop(false), None);
+        assert_eq!(m2.finish_start_thread(&cancel2, false), Some((Phase::Idle, None)));
+        assert!(m2.begin_start(false).is_ok());
     }
 }

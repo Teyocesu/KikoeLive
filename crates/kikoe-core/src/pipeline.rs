@@ -381,12 +381,15 @@ impl PipelineHandle {
     }
 
     /// The UI reports when it actually rendered a subtitle (for UI latency).
+    /// Consumes the matching publication entry so duplicate acks never double-count.
     pub fn record_ui_ack(&self, seg_id: u64, lang: TargetLanguage) {
         let now = self.shared.clock.now_ns();
-        let published = self.shared.published.lock().unwrap();
-        if let Some((_, l, t)) = published.iter().find(|(id, l, _)| *id == seg_id && *l == lang) {
-            let ms = now.saturating_sub(*t) as f64 / 1e6;
-            self.shared.latency.lock().unwrap().record_ui(*l, ms);
+        let mut published = self.shared.published.lock().unwrap();
+        if let Some(pos) = published.iter().position(|(id, l, _)| *id == seg_id && *l == lang) {
+            let (_, l, t) = published.remove(pos).unwrap();
+            drop(published);
+            let ms = now.saturating_sub(t) as f64 / 1e6;
+            self.shared.latency.lock().unwrap().record_ui(l, ms);
         }
     }
 
