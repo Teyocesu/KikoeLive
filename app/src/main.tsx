@@ -361,7 +361,7 @@ function App() {
                   ))}
                   {selectedMissingApp && (
                     <option value={selectedMissingApp}>
-                      {selectedMissingApp.slice(4)} (not playing)
+                      Selected app (no longer running)
                     </option>
                   )}
                 </optgroup>

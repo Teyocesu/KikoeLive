@@ -25,7 +25,7 @@ use crossbeam_like::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_
 use kikoe_core::audio::{AudioFormat, AudioPacket, CaptureError, CaptureStats, CaptureStream, SourceInfo, SourceKind};
 use kikoe_core::clock::PipelineClock;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, E_INVALIDARG, E_NOTIMPL, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, E_INVALIDARG, E_NOTIMPL, FILETIME, HANDLE};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
@@ -47,8 +47,8 @@ use windows::Win32::System::Com::{
     IAgileObject, IAgileObject_Impl, STGM_READ,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    WaitForSingleObject,
+    CreateEventW, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{Interface, PWSTR, Ref, implement};
@@ -128,7 +128,17 @@ fn friendly_name(dev: &IMMDevice) -> String {
     }
 }
 
-fn process_exe_name(pid: u32) -> Option<String> {
+struct ProcessIdentity {
+    pid: u32,
+    creation_100ns: u64,
+    exe_name: String,
+}
+
+fn filetime_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | u64::from(ft.dwLowDateTime)
+}
+
+fn process_identity(pid: u32) -> Option<ProcessIdentity> {
     if pid == 0 || pid == std::process::id() {
         return None;
     }
@@ -136,14 +146,34 @@ fn process_exe_name(pid: u32) -> Option<String> {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = vec![0u16; 512];
         let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let name_ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let (mut creation, mut exit, mut kernel, mut user) =
+            (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let times_ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
         let _ = CloseHandle(handle);
-        if !ok || len == 0 {
+        if !name_ok || len == 0 || !times_ok {
+            return None;
+        }
+        // Reject handles to already-exited processes.
+        if filetime_u64(exit) != 0 {
             return None;
         }
         let full = String::from_utf16_lossy(&buf[..len as usize]);
-        Path::new(&full).file_name().map(|n| n.to_string_lossy().into_owned())
+        let exe_name = Path::new(&full).file_name().map(|n| n.to_string_lossy().into_owned())?;
+        Some(ProcessIdentity { pid, creation_100ns: filetime_u64(creation), exe_name })
     }
+}
+
+fn format_app_source_id(pid: u32, creation_100ns: u64) -> String {
+    format!("{APP_SOURCE_PREFIX}{pid}:{creation_100ns}")
+}
+
+fn parse_app_source_id(id: &str) -> Option<(u32, u64)> {
+    let rest = id.strip_prefix(APP_SOURCE_PREFIX)?;
+    let (pid_s, ctime_s) = rest.split_once(':')?;
+    let pid = pid_s.parse::<u32>().ok()?;
+    let ctime = ctime_s.parse::<u64>().ok()?;
+    (pid != 0 && ctime != 0).then_some((pid, ctime))
 }
 
 fn friendly_app_label(exe: &str) -> String {
@@ -172,9 +202,9 @@ fn friendly_app_label(exe: &str) -> String {
 }
 
 struct AudioAppEntry {
-    exe_lower: String,
-    label: String,
     pid: u32,
+    creation_100ns: u64,
+    label: String,
     active: bool,
 }
 
@@ -185,7 +215,7 @@ fn enumerate_audio_apps(en: &IMMDeviceEnumerator) -> Vec<AudioAppEntry> {
     let Ok(n_dev) = (unsafe { coll.GetCount() }) else {
         return Vec::new();
     };
-    let mut by_exe: HashMap<String, AudioAppEntry> = HashMap::new();
+    let mut by_proc: HashMap<(u32, u64), AudioAppEntry> = HashMap::new();
     for i in 0..n_dev {
         let Ok(dev) = (unsafe { coll.Item(i) }) else { continue };
         let Ok(mgr) = (unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else { continue };
@@ -199,28 +229,44 @@ fn enumerate_audio_apps(en: &IMMDeviceEnumerator) -> Vec<AudioAppEntry> {
             }
             let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
             let Ok(pid) = (unsafe { ctrl2.GetProcessId() }) else { continue };
-            let Some(exe) = process_exe_name(pid) else { continue };
-            let exe_lower = exe.to_ascii_lowercase();
+            let Some(ident) = process_identity(pid) else { continue };
             let active = state == AudioSessionStateActive;
-            match by_exe.get_mut(&exe_lower) {
-                Some(existing) => {
-                    // Prefer an actively playing PID when an app has multiple sessions.
-                    if active && !existing.active {
-                        existing.pid = pid;
-                        existing.active = true;
-                    }
-                }
+            let key = (ident.pid, ident.creation_100ns);
+            match by_proc.get_mut(&key) {
+                Some(existing) => existing.active |= active,
                 None => {
-                    by_exe.insert(
-                        exe_lower.clone(),
-                        AudioAppEntry { exe_lower, label: friendly_app_label(&exe), pid, active },
+                    by_proc.insert(
+                        key,
+                        AudioAppEntry {
+                            pid: ident.pid,
+                            creation_100ns: ident.creation_100ns,
+                            label: friendly_app_label(&ident.exe_name),
+                            active,
+                        },
                     );
                 }
             }
         }
     }
-    let mut apps: Vec<AudioAppEntry> = by_exe.into_values().collect();
-    apps.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase())));
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    for app in by_proc.values() {
+        *label_counts.entry(app.label.clone()).or_default() += 1;
+    }
+    let mut apps: Vec<AudioAppEntry> = by_proc
+        .into_values()
+        .map(|mut app| {
+            if label_counts.get(&app.label).copied().unwrap_or(0) > 1 {
+                app.label = format!("{} (PID {})", app.label, app.pid);
+            }
+            app
+        })
+        .collect();
+    apps.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
     apps
 }
 
@@ -244,7 +290,7 @@ pub fn list_sources() -> Result<Vec<SourceInfo>, CaptureError> {
     out.sort_by_key(|s| !s.is_default);
     for app in enumerate_audio_apps(&en) {
         out.push(SourceInfo {
-            id: format!("{APP_SOURCE_PREFIX}{}", app.exe_lower),
+            id: format_app_source_id(app.pid, app.creation_100ns),
             label: app.label,
             kind: SourceKind::ApplicationLoopback,
             is_default: false,
@@ -386,18 +432,26 @@ fn start_audio_client(client: IAudioClient, rate: u32, channels: u16, info: Sour
     }
 }
 
-fn open_app_session(en: &IMMDeviceEnumerator, exe_lower: &str) -> Result<Session, CaptureError> {
-    let apps = enumerate_audio_apps(en);
-    let Some(app) = apps.into_iter().find(|a| a.exe_lower == exe_lower) else {
-        return Err(CaptureError::NoSource(format!(
-            "No running audio session found for {}. Start playback in the app and refresh sources.",
-            friendly_app_label(exe_lower)
-        )));
+fn open_app_session(source_id: &str) -> Result<Session, CaptureError> {
+    let Some((pid, expected_creation)) = parse_app_source_id(source_id) else {
+        return Err(CaptureError::NoSource(
+            "Selected application source is outdated. Refresh sources and pick the running app again.".into(),
+        ));
     };
-    let client = activate_process_loopback(app.pid)?;
+    let Some(ident) = process_identity(pid) else {
+        return Err(CaptureError::NoSource(
+            "The selected application is no longer running. Refresh sources and pick it again.".into(),
+        ));
+    };
+    if ident.creation_100ns != expected_creation {
+        return Err(CaptureError::NoSource(
+            "The selected application restarted with a new process identity. Refresh sources and pick it again.".into(),
+        ));
+    }
+    let client = activate_process_loopback(pid)?;
     let info = SourceInfo {
-        id: format!("{APP_SOURCE_PREFIX}{}", app.exe_lower),
-        label: app.label,
+        id: format_app_source_id(ident.pid, ident.creation_100ns),
+        label: friendly_app_label(&ident.exe_name),
         kind: SourceKind::ApplicationLoopback,
         is_default: false,
     };
@@ -405,8 +459,8 @@ fn open_app_session(en: &IMMDeviceEnumerator, exe_lower: &str) -> Result<Session
 }
 
 fn open_session(en: &IMMDeviceEnumerator, source_id: Option<&str>) -> Result<Session, CaptureError> {
-    if let Some(exe) = source_id.and_then(|id| id.strip_prefix(APP_SOURCE_PREFIX)) {
-        return open_app_session(en, &exe.to_ascii_lowercase());
+    if let Some(id) = source_id.filter(|id| id.starts_with(APP_SOURCE_PREFIX)) {
+        return open_app_session(id);
     }
     unsafe {
         let dev = match source_id {
@@ -672,10 +726,32 @@ mod tests {
     }
 
     #[test]
-    fn missing_app_session_returns_friendly_no_source_error() {
+    fn parses_and_rejects_app_source_ids() {
+        assert_eq!(parse_app_source_id("app:1234:999999"), Some((1234, 999_999)));
+        assert_eq!(parse_app_source_id("app:chrome.exe"), None);
+        assert_eq!(parse_app_source_id("app:0:999999"), None);
+        assert_eq!(parse_app_source_id("app:1234:0"), None);
+    }
+
+    #[test]
+    fn missing_or_mismatched_process_identity_fails_explicitly() {
         let clock = PipelineClock::new();
-        let err = WasapiLoopback::open(Some("app:definitely_not_running_kikoelive_999.exe"), clock).err().unwrap();
+        // Legacy name-only ID or non-existent PID must fail with NoSource.
+        let err = WasapiLoopback::open(Some("app:chrome.exe"), clock).err().unwrap();
         assert!(matches!(err, CaptureError::NoSource(_)), "unexpected error: {err:?}");
+
+        let err2 = WasapiLoopback::open(Some("app:99999999:123456789"), clock).err().unwrap();
+        assert!(matches!(err2, CaptureError::NoSource(_)), "unexpected error: {err2:?}");
+
+        // Existing process with WRONG creation timestamp (PID reuse simulation) must fail explicitly.
+        if let Ok(sources) = list_sources()
+            && let Some(app) = sources.iter().find(|s| s.kind == SourceKind::ApplicationLoopback)
+            && let Some((pid, ctime)) = parse_app_source_id(&app.id)
+        {
+            let wrong = format_app_source_id(pid, ctime.wrapping_add(1));
+            let err3 = WasapiLoopback::open(Some(&wrong), clock).err().unwrap();
+            assert!(matches!(err3, CaptureError::NoSource(_)), "wrong creation time must fail: {err3:?}");
+        }
     }
 
     #[test]
@@ -697,5 +773,105 @@ mod tests {
             let _ = stream.next_packet(Duration::from_millis(200));
             stream.stop();
         }
+    }
+
+    /// Physical audio isolation verification on Windows 11:
+    /// Spawns two independent processes playing distinct pure tones simultaneously
+    /// (Process A = 440 Hz, Process B = 1000 Hz), captures ONLY Process A via
+    /// process loopback, and proves 440 Hz energy dominates 1000 Hz by > 20 dB.
+    #[test]
+    #[ignore = "plays brief 440Hz + 1000Hz tones on the active Windows 11 audio device"]
+    fn isolates_target_process_from_simultaneous_other_process() {
+        fn write_sine_wav(path: &Path, freq_hz: f64, secs: f64) {
+            let rate = 48_000u32;
+            let n = (rate as f64 * secs) as usize;
+            let data_bytes = (n * 2) as u32;
+            let mut out = Vec::with_capacity(44 + data_bytes as usize);
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            out.extend_from_slice(b"WAVEfmt ");
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            out.extend_from_slice(&1u16.to_le_bytes()); // mono
+            out.extend_from_slice(&rate.to_le_bytes());
+            out.extend_from_slice(&(rate * 2).to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&16u16.to_le_bytes());
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&data_bytes.to_le_bytes());
+            for i in 0..n {
+                let s = (2.0 * std::f64::consts::PI * freq_hz * (i as f64) / rate as f64).sin();
+                let v = (s * 0.25 * i16::MAX as f64) as i16;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(path, out).unwrap();
+        }
+
+        fn tone_power(mono: &[f32], rate: f64, freq_hz: f64) -> f64 {
+            let n = mono.len() as f64;
+            if n == 0.0 {
+                return 0.0;
+            }
+            let w = 2.0 * std::f64::consts::PI * freq_hz / rate;
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (i, &x) in mono.iter().enumerate() {
+                let a = w * i as f64;
+                re += f64::from(x) * a.cos();
+                im += f64::from(x) * a.sin();
+            }
+            (re * re + im * im) / (n * n)
+        }
+
+        let dir = std::env::temp_dir().join(format!("kikoe-iso-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_a = dir.join("tone_440.wav");
+        let wav_b = dir.join("tone_1000.wav");
+        write_sine_wav(&wav_a, 440.0, 3.0);
+        write_sine_wav(&wav_b, 1000.0, 3.0);
+
+        let spawn_player = |wav: &Path| {
+            let p = wav.to_string_lossy().replace('\'', "''");
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &format!("(New-Object Media.SoundPlayer '{p}').PlaySync()")])
+                .spawn()
+                .expect("spawn powershell player")
+        };
+
+        let mut child_a = spawn_player(&wav_a);
+        let mut child_b = spawn_player(&wav_b);
+        let pid_a = child_a.id();
+        let ident_a = process_identity(pid_a).expect("process A identity");
+        let src_a = format_app_source_id(ident_a.pid, ident_a.creation_100ns);
+
+        // Give both players time to start audio output.
+        std::thread::sleep(Duration::from_millis(600));
+
+        let clock = PipelineClock::new();
+        let mut stream = WasapiLoopback::open(Some(&src_a), clock).expect("open loopback for process A");
+        let mut mono = Vec::new();
+        let mut rate = 48_000f64;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(1200) && mono.len() < 48_000 {
+            if let Ok(Some(pkt)) = stream.next_packet(Duration::from_millis(50)) {
+                rate = f64::from(pkt.format.sample_rate);
+                kikoe_core::audio::downmix_to_mono(&pkt.samples, pkt.format.channels, &mut mono);
+            }
+        }
+        stream.stop();
+        let _ = child_a.kill();
+        let _ = child_b.kill();
+        let _ = child_a.wait();
+        let _ = child_b.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let p440 = tone_power(&mono, rate, 440.0);
+        let p1000 = tone_power(&mono, rate, 1000.0);
+        let ratio_db = 10.0 * (p440 / p1000.max(1e-12)).log10();
+        eprintln!(
+            "Isolation proof: captured {} samples @ {rate:.0} Hz | P(440Hz)={p440:.6e}, P(1000Hz)={p1000:.6e}, SNR={ratio_db:.1} dB",
+            mono.len()
+        );
+        assert!(p440 > 1e-4, "expected strong 440 Hz signal from target process A, got {p440:.6e}");
+        assert!(ratio_db > 20.0, "expected >20 dB isolation of 440 Hz over 1000 Hz, got {ratio_db:.1} dB");
     }
 }
