@@ -20,6 +20,8 @@ pub const ASR_SAMPLE_RATE: u32 = 16_000;
 pub enum SourceKind {
     /// Everything the OS is playing (WASAPI loopback / ScreenCaptureKit audio).
     SystemLoopback,
+    /// Audio isolated to a single application process tree (Windows 11 process loopback).
+    ApplicationLoopback,
     /// A pre-recorded file, used only by the evaluation harness.
     File,
 }

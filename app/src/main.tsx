@@ -238,6 +238,12 @@ function App() {
   const smallAsr = models.find((m) => m.id === "whisper-small-q5_1");
   const cpuHeavyAsr = !effectiveGpu && settings.asr_model === "whisper-large-v3-turbo-q5_0";
   const activeAsrName = models.find((m) => m.id === settings.asr_model)?.display_name ?? settings.asr_model;
+  const outputSources = sources.filter((s) => s.kind !== "application_loopback");
+  const appSources = sources.filter((s) => s.kind === "application_loopback");
+  const selectedMissingApp =
+    settings.source_id?.startsWith("app:") && !appSources.some((s) => s.id === settings.source_id)
+      ? settings.source_id
+      : null;
 
   const [latest, ...history] = lines;
   const opacityPct = Math.round(settings.overlay.opacity * 100);
@@ -339,7 +345,7 @@ function App() {
         )}
 
         <div className="output-row">
-          <label className="field-label" htmlFor="src">Output</label>
+          <label className="field-label" htmlFor="src">Source</label>
           <div className="output-control">
             <select
               id="src"
@@ -348,11 +354,27 @@ function App() {
               onChange={(e) => void patch({ source_id: e.target.value || null })}
             >
               <option value="">
-                Default{sources.find((s) => s.is_default) ? ` — ${sources.find((s) => s.is_default)!.label}` : ""}
+                Default{outputSources.find((s) => s.is_default) ? ` — ${outputSources.find((s) => s.is_default)!.label}` : ""}
               </option>
-              {sources.map((s) => (
-                <option key={s.id} value={s.id}>{s.label}</option>
-              ))}
+              {outputSources.length > 0 && (
+                <optgroup label="Audio outputs (system-wide)">
+                  {outputSources.map((s) => (
+                    <option key={s.id} value={s.id}>{s.label}</option>
+                  ))}
+                </optgroup>
+              )}
+              {(appSources.length > 0 || selectedMissingApp) && (
+                <optgroup label="Running apps (Windows 11)">
+                  {appSources.map((s) => (
+                    <option key={s.id} value={s.id}>{s.label}</option>
+                  ))}
+                  {selectedMissingApp && (
+                    <option value={selectedMissingApp}>
+                      {selectedMissingApp.slice(4)} (not playing)
+                    </option>
+                  )}
+                </optgroup>
+              )}
             </select>
             <div
               className="level-rail"
