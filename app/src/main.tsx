@@ -173,6 +173,22 @@ function App() {
     if (!settings) return;
     await patch({ glossary: removeGlossaryEntry(settings.glossary, source, scope) });
   };
+  const exportGlossaryFile = async () => {
+    if (!settings || settings.glossary.length === 0) return;
+    try {
+      await api.exportGlossary();
+    } catch (e) {
+      setNotice(String(e));
+    }
+  };
+  const importGlossaryFile = async () => {
+    try {
+      const updated = await api.importGlossary(true);
+      if (updated) setSettings(updated);
+    } catch (e) {
+      setNotice(String(e));
+    }
+  };
   const useExisting = async (m: ModelState) => {
     const picked = await open({
       multiple: false,
@@ -563,6 +579,22 @@ function App() {
                 Add
               </button>
             </form>
+            <div className="gloss-io">
+              <span className="dim-text">{settings.glossary.length} / 40 terms</span>
+              <div className="gloss-io-btns">
+                <button type="button" className="text-btn" onClick={() => void importGlossaryFile()}>
+                  Import…
+                </button>
+                <button
+                  type="button"
+                  className="text-btn"
+                  disabled={settings.glossary.length === 0}
+                  onClick={() => void exportGlossaryFile()}
+                >
+                  Export…
+                </button>
+              </div>
+            </div>
             {settings.glossary.length === 0 ? (
               <p className="dim-text gloss-empty">
                 Add creator names (Both) or language-specific terms (EN / ES) — applies live.

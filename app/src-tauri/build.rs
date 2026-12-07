@@ -7,6 +7,8 @@ fn main() {
         "list_sources",
         "set_language",
         "update_settings",
+        "export_glossary",
+        "import_glossary",
         "reset_overlay_position",
         "subtitle_rendered",
         "download_model",

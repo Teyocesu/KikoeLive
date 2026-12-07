@@ -11,6 +11,8 @@
     "allow-list-sources",
     "allow-set-language",
     "allow-update-settings",
+    "allow-export-glossary",
+    "allow-import-glossary",
     "allow-reset-overlay-position",
     "allow-subtitle-rendered",
     "allow-download-model",

@@ -6,8 +6,10 @@ use std::path::PathBuf;
 
 use kikoe_core::lang::TargetLanguage;
 use kikoe_core::models::{DEFAULT_ASR_ID, VerifiedRecord};
-use kikoe_core::translate::GlossaryEntry;
+use kikoe_core::translate::{GlossaryEntry, sanitize_glossary};
 use serde::{Deserialize, Serialize};
+
+pub const MAX_GLOSSARY_FILE_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -137,6 +139,47 @@ impl Settings {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GlossaryFile {
+    List(Vec<GlossaryEntry>),
+    Wrapped { glossary: Vec<GlossaryEntry> },
+}
+
+/// Parse a JSON glossary file (plain array or `{ "glossary": [...] }`, with
+/// optional UTF-8 BOM) and sanitize all entries through `sanitize_glossary`.
+pub fn parse_glossary_json(raw: &str) -> Result<Vec<GlossaryEntry>, String> {
+    let parsed: GlossaryFile =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| format!("invalid glossary JSON: {e}"))?;
+    let raw_entries = match parsed {
+        GlossaryFile::List(v) => v,
+        GlossaryFile::Wrapped { glossary } => glossary,
+    };
+    Ok(sanitize_glossary(&raw_entries))
+}
+
+pub fn load_glossary_file(path: &std::path::Path) -> Result<Vec<GlossaryEntry>, String> {
+    if !path.is_absolute() || !path.is_file() {
+        return Err("choose an existing JSON glossary file".into());
+    }
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_GLOSSARY_FILE_BYTES {
+        return Err(format!("glossary file is too large (max {} KB)", MAX_GLOSSARY_FILE_BYTES / 1024));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read glossary file: {e}"))?;
+    parse_glossary_json(&text)
+}
+
+pub fn save_glossary_file(path: &std::path::Path, entries: &[GlossaryEntry]) -> Result<usize, String> {
+    if !path.is_absolute() {
+        return Err("choose an absolute destination path".into());
+    }
+    let clean = sanitize_glossary(entries);
+    let json = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| format!("cannot write glossary file: {e}"))?;
+    Ok(clean.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +205,42 @@ mod tests {
         assert!(tiny.validated_bounds(&mon).is_none());
         let nan = OverlaySettings { x: Some(f64::NAN), y: Some(100.0), width: Some(900.0), height: Some(150.0), ..Default::default() };
         assert!(nan.validated_bounds(&mon).is_none());
+    }
+
+    #[test]
+    fn glossary_json_roundtrip_bom_and_legacy_scope() {
+        use kikoe_core::translate::GlossaryScope;
+        let dir = std::env::temp_dir().join(format!("kikoe-gloss-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("profile.json");
+        let entries = vec![
+            GlossaryEntry { source: "時オカ".into(), target: "Ocarina of Time".into(), lang: GlossaryScope::Both },
+            GlossaryEntry { source: "切り抜き".into(), target: "recorte".into(), lang: GlossaryScope::Es },
+            GlossaryEntry { source: "切り抜き".into(), target: "clip".into(), lang: GlossaryScope::En },
+        ];
+        assert_eq!(save_glossary_file(&file, &entries).unwrap(), 3);
+        let loaded = load_glossary_file(&file).unwrap();
+        assert_eq!(loaded, entries);
+
+        // BOM + wrapped settings format + legacy entry without `lang` field defaults to `both`.
+        let legacy = "\u{feff}{\"glossary\":[{\"source\":\"ぺこら\",\"target\":\"Pekora\"}]}";
+        let parsed = parse_glossary_json(legacy).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].lang, GlossaryScope::Both);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glossary_import_rejects_oversized_and_corrupt_files() {
+        let dir = std::env::temp_dir().join(format!("kikoe-gloss-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.json");
+        std::fs::write(&big, vec![b' '; (MAX_GLOSSARY_FILE_BYTES + 16) as usize]).unwrap();
+        assert!(load_glossary_file(&big).is_err());
+
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "{not json").unwrap();
+        assert!(load_glossary_file(&bad).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
