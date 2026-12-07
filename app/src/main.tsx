@@ -7,9 +7,12 @@ import {
   type PipelineStats, type Settings, type Snapshot, type SourceInfo,
 } from "./api";
 import { entryScope, removeGlossaryEntry, upsertGlossary } from "./glossary";
+import {
+  applyTranslation, formatLineForCopy, markLanguageSwitch, markSkipped,
+  pruneHistory, pushTranscript, type HistoryLine,
+} from "./history";
 import "./styles.css";
 
-interface Line { seg: number; ja: string; text?: string; lang?: Lang; note?: string }
 interface Dl { state: string; downloaded: number; total: number; bps: number; error: string | null }
 type PanelTab = "overlay" | "glossary" | "models" | "diagnostics";
 
@@ -46,7 +49,8 @@ function App() {
   const [models, setModels] = useState<ModelState[]>([]);
   const [lang, setLang] = useState<Lang>("en");
   const [sources, setSources] = useState<SourceInfo[]>([]);
-  const [lines, setLines] = useState<Line[]>([]);
+  const [lines, setLines] = useState<HistoryLine[]>([]);
+  const [copiedSeg, setCopiedSeg] = useState<number | null>(null);
   const [level, setLevel] = useState(0);
   const [stats, setStats] = useState<PipelineStats | null>(null);
   const [mt, setMt] = useState<string | null>(null);
@@ -69,11 +73,14 @@ function App() {
   const applyLanguage = useCallback((l: Lang) => {
     setLang(l);
     langRef.current = l;
-    setLines((ls) =>
-      ls
-        .filter((x) => x.text !== undefined) // drop in-flight untranslated lines from the previous language
-        .map((x) => (x.lang !== l ? { ...x, note: LANG_LABEL[l] } : x))
-    );
+    setLines((ls) => markLanguageSwitch(ls, l, LANG_LABEL[l], Date.now()));
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setLines((ls) => (ls.length > 0 ? pruneHistory(ls, Date.now()) : ls));
+    }, 30_000);
+    return () => window.clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -90,7 +97,10 @@ function App() {
       }),
       onPipeline((e: PipelineEvent) => {
         switch (e.kind) {
-          case "state": setPs(e.state); break;
+          case "state":
+            setPs(e.state);
+            if (e.state === "stopped") setLines([]);
+            break;
           case "level": setLevel(e.in_speech ? Math.max(0.35, e.speech_prob) : e.speech_prob * 0.5); break;
           case "stats": setStats(e.stats); break;
           case "model_status":
@@ -98,15 +108,15 @@ function App() {
               : e.status.status === "failed" ? `Translator failed: ${e.status.message}` : null);
             break;
           case "transcript":
-            setLines((l) => [{ seg: e.seg_id, ja: e.ja }, ...l].slice(0, 8));
+            setLines((l) => pushTranscript(l, e.seg_id, e.ja, Date.now()));
             break;
           case "translation":
             if (e.lang !== langRef.current) break; // never show a line under the wrong language
-            setLines((l) => l.map((x) => (x.seg === e.seg_id ? { ...x, text: e.text, lang: e.lang, note: undefined } : x)));
+            setLines((l) => applyTranslation(l, e.seg_id, e.text, e.lang, Date.now()));
             break;
           case "translation_skipped":
             if (e.lang !== langRef.current) break;
-            setLines((l) => l.map((x) => (x.seg === e.seg_id && !x.text ? { ...x, note: "skipped" } : x)));
+            setLines((l) => markSkipped(l, e.seg_id, Date.now()));
             break;
           case "error":
             if (!e.recoverable) setNotice(`${e.stage}: ${e.message}`);
@@ -172,6 +182,17 @@ function App() {
     });
     if (typeof picked === "string") {
       try { await api.useExisting(m.id, picked); } catch (e) { setNotice(String(e)); }
+    }
+  };
+
+  const copyLine = async (line: HistoryLine) => {
+    if (!settings) return;
+    try {
+      await navigator.clipboard.writeText(formatLineForCopy(line, settings.show_japanese));
+      setCopiedSeg(line.seg);
+      window.setTimeout(() => setCopiedSeg((cur) => (cur === line.seg ? null : cur)), 1200);
+    } catch (e) {
+      setNotice(`Clipboard unavailable: ${String(e)}`);
     }
   };
 
@@ -315,19 +336,26 @@ function App() {
       <section className="stream" aria-label="Subtitles">
         <div className="stream-bar">
           <span className="section-title">Japanese → {LANG_LABEL[lang]}</span>
-          <label className="check-control">
-            <input
-              type="checkbox"
-              checked={settings.show_japanese}
-              onChange={(e) => void patch({ show_japanese: e.target.checked })}
-            />
-            <span className="check-box" aria-hidden="true">
-              <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M2.5 6.2L5 8.6L9.5 3.4" />
-              </svg>
-            </span>
-            <span>Original Japanese</span>
-          </label>
+          <div className="stream-actions">
+            {lines.length > 0 && (
+              <button type="button" className="text-btn" title="Clear recent history (max 10 min in memory)" onClick={() => setLines([])}>
+                Clear
+              </button>
+            )}
+            <label className="check-control">
+              <input
+                type="checkbox"
+                checked={settings.show_japanese}
+                onChange={(e) => void patch({ show_japanese: e.target.checked })}
+              />
+              <span className="check-box" aria-hidden="true">
+                <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M2.5 6.2L5 8.6L9.5 3.4" />
+                </svg>
+              </span>
+              <span>Original Japanese</span>
+            </label>
+          </div>
         </div>
 
         {!latest ? (
@@ -338,14 +366,19 @@ function App() {
           <>
             {/* Active Current Utterance */}
             <div className="stage-current" key={`cur-${latest.seg}-${latest.lang ?? "p"}`}>
-              {settings.show_japanese && <div className="cur-ja" lang="ja">{latest.ja}</div>}
+              <div className="cur-head">
+                {settings.show_japanese ? <div className="cur-ja" lang="ja">{latest.ja}</div> : <span />}
+                <button type="button" className="copy-btn" onClick={() => void copyLine(latest)}>
+                  {copiedSeg === latest.seg ? "Copied" : "Copy"}
+                </button>
+              </div>
               <div className={`cur-tr ${latest.note ? "stale" : ""}`}>
                 {latest.text ?? <span className="pending">{latest.note ?? "Translating…"}</span>}
                 {latest.text && latest.note && <span className="stale-note">→ {latest.note}</span>}
               </div>
             </div>
 
-            {/* Quiet Scrollable History */}
+            {/* Quiet Scrollable History (bounded to last 10 min, in memory only) */}
             <div className="history-wrap">
               {history.length > 0 && (
                 <ol className="history-list">
@@ -358,7 +391,14 @@ function App() {
                           {l.text && l.note && <span className="stale-note">→ {l.note}</span>}
                         </div>
                       </div>
-                      <span className="hist-idx">#{String(l.seg).padStart(2, "0")}</span>
+                      <button
+                        type="button"
+                        className="copy-btn"
+                        aria-label={`Copy segment ${l.seg}`}
+                        onClick={() => void copyLine(l)}
+                      >
+                        {copiedSeg === l.seg ? "Copied" : `#${String(l.seg).padStart(2, "0")}`}
+                      </button>
                     </li>
                   ))}
                 </ol>
