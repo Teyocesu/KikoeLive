@@ -7,10 +7,10 @@ import {
 } from "./api";
 import "./overlay.css";
 
-// Two-line subtitle: the newest Japanese line, and the newest translation in the
-// selected language. A translation is only replaced by a newer one (no blank
-// flashes); after a language switch the old line is dimmed until the first line
-// in the new language arrives. Everything fades after a pause in speech.
+// Two-line subtitle: Japanese line and translation always strictly paired by
+// segment ID so a late translation for an older segment can never appear under
+// a newer Japanese line. After a language switch the old line is dimmed until
+// the first line in the new language arrives. Everything fades after a pause.
 const FADE_AFTER_MS = 7000;
 
 function Overlay() {
@@ -20,6 +20,7 @@ function Overlay() {
   const [tr, setTr] = useState<{ seg: number; text: string; lang: Lang } | null>(null);
   const [faded, setFaded] = useState(false);
   const langRef = useRef<Lang>("en");
+  const showJaRef = useRef(true);
   const jaSegRef = useRef(0);
   const shownSeg = useRef(0);
   const fadeTimer = useRef<number | undefined>(undefined);
@@ -31,24 +32,47 @@ function Overlay() {
   };
 
   useEffect(() => {
-    api.snapshot().then((s) => { setSettings(s.settings); setLang(s.lang); langRef.current = s.lang; });
+    api.snapshot().then((s) => {
+      setSettings(s.settings);
+      showJaRef.current = s.settings.show_japanese;
+      setLang(s.lang);
+      langRef.current = s.lang;
+    });
     const subs = [
       onApp((e) => {
-        if (e.kind === "settings") setSettings(e.settings);
+        if (e.kind === "settings") {
+          setSettings(e.settings);
+          showJaRef.current = e.settings.show_japanese;
+        }
         if (e.kind === "language") { setLang(e.lang); langRef.current = e.lang; }
       }),
       onPipeline((e) => {
-        if (e.kind === "transcript") { jaSegRef.current = e.seg_id; setJa({ seg: e.seg_id, text: e.ja }); touch(); }
+        if (e.kind === "transcript") {
+          if (e.seg_id >= jaSegRef.current) {
+            jaSegRef.current = e.seg_id;
+            setJa({ seg: e.seg_id, text: e.ja });
+            touch();
+          }
+        }
         if (e.kind === "translation") {
           if (e.lang !== langRef.current || e.seg_id < shownSeg.current) return;
           shownSeg.current = e.seg_id;
+          if (e.seg_id >= jaSegRef.current) {
+            jaSegRef.current = e.seg_id;
+            setJa({ seg: e.seg_id, text: e.ja });
+          }
           setTr({ seg: e.seg_id, text: e.text, lang: e.lang });
           touch();
-          ackAfterPaint(e.seg_id, e.lang);
+          if (!showJaRef.current || e.seg_id === jaSegRef.current) {
+            ackAfterPaint(e.seg_id, e.lang);
+          }
         }
         if (e.kind === "translation_skipped") {
-          // Never leave an older segment's translation paired with a newer Japanese line.
-          if (e.seg_id === jaSegRef.current && e.seg_id > shownSeg.current) {
+          if (e.lang !== langRef.current) return;
+          // Advance the high-water mark so an older in-flight translation cannot
+          // later overwrite or appear under this skipped segment's Japanese line.
+          if (e.seg_id >= shownSeg.current) {
+            shownSeg.current = e.seg_id;
             setTr(null);
             touch();
           }
@@ -66,7 +90,9 @@ function Overlay() {
 
   if (!settings) return null;
   const o = settings.overlay;
-  const stale = tr !== null && tr.lang !== lang;
+  // When Japanese is visible, never show a translation from a different segment.
+  const activeTr = tr !== null && (!settings.show_japanese || ja === null || tr.seg === ja.seg) ? tr : null;
+  const stale = activeTr !== null && activeTr.lang !== lang;
   const win = isTauriRuntime() ? getCurrentWindow() : null;
 
   return (
@@ -89,10 +115,10 @@ function Overlay() {
       )}
       <div
         className={`tr ${stale ? "stale" : ""}`}
-        lang={tr?.lang ?? lang}
-        key={tr ? `tr-${tr.seg}-${tr.lang}` : "tr-empty"}
+        lang={activeTr?.lang ?? lang}
+        key={activeTr ? `tr-${activeTr.seg}-${activeTr.lang}` : "tr-empty"}
       >
-        {tr?.text ?? (ja ? "" : <span className="idle">KikoeLive · {LANG_LABEL[lang]}</span>)}
+        {activeTr?.text ?? (ja ? "" : <span className="idle">KikoeLive · {LANG_LABEL[lang]}</span>)}
         {stale && <span className="switching" data-nodrag>→ {LANG_LABEL[lang]}</span>}
       </div>
 

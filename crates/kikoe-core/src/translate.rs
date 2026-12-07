@@ -28,6 +28,32 @@ const BASE_GLOSSARY: &str = "スパチャ = superchat; 配信 = stream; コラ�
 
 pub const MAX_GLOSSARY_ENTRIES: usize = 40;
 pub const MAX_GLOSSARY_FIELD_CHARS: usize = 64;
+/// Hard cap on user glossary text injected into a single prompt so even a full
+/// 40 x 64-char glossary can never overflow `n_ctx = 1024`.
+pub const MAX_PROMPT_GLOSSARY_CHARS: usize = 160;
+const CTX_LIMIT_TOKENS: usize = 1024;
+const DIRECT_PREFIX_BUDGET_TOKENS: usize = 490;
+const ASSISTED_PREFIX_BUDGET_TOKENS: usize = 590;
+const SUFFIX_OVERHEAD_TOKENS: usize = 36;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlossaryScope {
+    #[default]
+    Both,
+    En,
+    Es,
+}
+
+impl GlossaryScope {
+    pub fn applies_to(self, target: TargetLanguage) -> bool {
+        match self {
+            GlossaryScope::Both => true,
+            GlossaryScope::En => target == TargetLanguage::En,
+            GlossaryScope::Es => target == TargetLanguage::Es,
+        }
+    }
+}
 
 /// A user-defined Japanese -> target-language term (creator name, catchphrase,
 /// game term, etc.) stored locally and applied live to translation prompts.
@@ -35,6 +61,9 @@ pub const MAX_GLOSSARY_FIELD_CHARS: usize = 64;
 pub struct GlossaryEntry {
     pub source: String,
     pub target: String,
+    /// Which target language(s) receive this term (`both` for proper names, or `en`/`es`).
+    #[serde(default)]
+    pub lang: GlossaryScope,
 }
 
 fn clean_glossary_field(raw: &str) -> String {
@@ -59,8 +88,8 @@ fn clean_glossary_field(raw: &str) -> String {
         .collect()
 }
 
-/// Sanitize, deduplicate, and bound user glossary entries so untrusted input
-/// cannot inject prompt structure or overflow the context window.
+/// Sanitize, deduplicate (by `(source, lang)`), and bound user glossary entries
+/// so untrusted input cannot inject prompt structure.
 pub fn sanitize_glossary(entries: &[GlossaryEntry]) -> Vec<GlossaryEntry> {
     let mut out: Vec<GlossaryEntry> = Vec::new();
     for e in entries {
@@ -69,28 +98,92 @@ pub fn sanitize_glossary(entries: &[GlossaryEntry]) -> Vec<GlossaryEntry> {
         if source.is_empty() || target.is_empty() {
             continue;
         }
-        if let Some(existing) = out.iter_mut().find(|x| x.source == source) {
+        if let Some(existing) = out.iter_mut().find(|x| x.source == source && x.lang == e.lang) {
             existing.target = target;
         } else if out.len() < MAX_GLOSSARY_ENTRIES {
-            out.push(GlossaryEntry { source, target });
+            out.push(GlossaryEntry { source, target, lang: e.lang });
         }
     }
     out
 }
 
-fn format_glossary(user: &[GlossaryEntry]) -> String {
+/// Conservative upper bound on tokens used by mixed Japanese/Latin text so we
+/// always reserve enough room in `n_ctx = 1024` for context, line, draft, and output.
+fn conservative_tokens(s: &str) -> usize {
+    // Non-ASCII (CJK) can take ~1.5 tokens/char worst case; ASCII ~0.5 tokens/char.
+    let mut halves = 0usize;
+    for c in s.chars() {
+        halves += if c.is_ascii() { 1 } else { 3 };
+    }
+    halves.div_ceil(2)
+}
+
+fn glossary_char_budget(assisted: bool, context: &[String], line: &str, draft: Option<&str>, max_tokens: u32) -> usize {
+    let prefix = if assisted { ASSISTED_PREFIX_BUDGET_TOKENS } else { DIRECT_PREFIX_BUDGET_TOKENS };
+    let used = prefix
+        + SUFFIX_OVERHEAD_TOKENS
+        + max_tokens as usize
+        + 8
+        + context.iter().map(|c| conservative_tokens(c) + 2).sum::<usize>()
+        + conservative_tokens(line)
+        + draft.map_or(0, |d| conservative_tokens(d) + 6);
+    let free_tokens = CTX_LIMIT_TOKENS.saturating_sub(used);
+    // Reserve ~1.5 tokens per glossary character worst case.
+    let max_chars = (free_tokens * 2) / 3;
+    max_chars.min(MAX_PROMPT_GLOSSARY_CHARS)
+}
+
+/// Select only user glossary entries relevant to `lang` that actually appear in
+/// `context` or `line`, capped to `char_budget` so `n_ctx = 1024` never overflows.
+fn matched_glossary_line(
+    user: &[GlossaryEntry],
+    lang: TargetLanguage,
+    context: &[String],
+    line: &str,
+    char_budget: usize,
+) -> String {
+    if char_budget == 0 {
+        return String::new();
+    }
     let clean = sanitize_glossary(user);
     if clean.is_empty() {
-        return BASE_GLOSSARY.to_string();
+        return String::new();
     }
-    let mut s = String::from(BASE_GLOSSARY);
-    for e in clean {
-        s.push_str("; ");
-        s.push_str(&e.source);
-        s.push_str(" = ");
-        s.push_str(&e.target);
+    let mut haystack = line.to_lowercase();
+    for c in context {
+        haystack.push('\n');
+        haystack.push_str(&c.to_lowercase());
     }
-    s
+    // Prefer language-specific overrides over `Both` when the same `source` exists for both.
+    let mut matched: Vec<GlossaryEntry> = Vec::new();
+    for e in clean.into_iter().filter(|e| e.lang.applies_to(lang)) {
+        if !haystack.contains(&e.source.to_lowercase()) {
+            continue;
+        }
+        if let Some(pos) = matched.iter().position(|m| m.source == e.source) {
+            if e.lang != GlossaryScope::Both {
+                matched[pos] = e;
+            }
+        } else {
+            matched.push(e);
+        }
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for e in matched {
+        let piece = format!("{} = {}", e.source, e.target);
+        let sep = if out.is_empty() { 0 } else { 2 };
+        let piece_chars = piece.chars().count();
+        if used + sep + piece_chars > char_budget {
+            break;
+        }
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(&piece);
+        used += sep + piece_chars;
+    }
+    out
 }
 
 /// How a target language is produced.
@@ -105,7 +198,7 @@ pub enum Route {
     EnglishAssisted,
 }
 
-fn system_prompt(lang: TargetLanguage, assisted: bool, glossary: &[GlossaryEntry]) -> String {
+fn system_prompt(lang: TargetLanguage, assisted: bool) -> String {
     let (target, style) = match lang {
         TargetLanguage::En => ("English", "Natural, casual English, short enough to read as a subtitle."),
         TargetLanguage::Es => (
@@ -120,7 +213,6 @@ The Japanese line is the source of truth: use the draft only to help you underst
     } else {
         ""
     };
-    let terms = format_glossary(glossary);
     format!(
         "You translate live Japanese speech from streams and videos (creators, VTubers, gaming) into {target} subtitles.\n\
 Translate ONLY the text after \"Line:\". Lines under \"Context:\" were said just before; use them only to understand the line and never translate or repeat them.{draft}\n\
@@ -133,7 +225,7 @@ Rules:\n\
 - If the line is an unfinished fragment, translate it as a fragment.\n\
 - {style}\n\
 - Speakers sometimes refer to themselves in the third person by name; keep the name, do not turn it into \"I\".\n\
-- Names and terms: {terms}.\n\
+- Names and terms: {BASE_GLOSSARY}.\n\
 Output only the {target} subtitle on a single line."
     )
 }
@@ -167,7 +259,16 @@ fn examples_for(lang: TargetLanguage) -> &'static [(&'static str, &'static str)]
 }
 
 pub fn user_message(context: &[String], line: &str) -> String {
+    user_message_with_glossary(context, line, "")
+}
+
+fn user_message_with_glossary(context: &[String], line: &str, matched_terms: &str) -> String {
     let mut s = String::new();
+    if !matched_terms.is_empty() {
+        s.push_str("Glossary (use these exact terms): ");
+        s.push_str(matched_terms);
+        s.push('\n');
+    }
     if !context.is_empty() {
         s.push_str("Context:\n");
         for c in context {
@@ -195,14 +296,17 @@ impl RenderedPrompt {
     }
 }
 
+fn max_output_tokens(line: &str) -> u32 {
+    (line.chars().count() as u32 * 3).clamp(24, 160)
+}
+
 fn chatml(system: String, turns: Vec<(String, String)>, user: String, line: &str) -> RenderedPrompt {
     let mut prefix = format!("<|im_start|>system\n{system}<|im_end|>\n");
     for (u, a) in turns {
         prefix.push_str(&format!("<|im_start|>user\n{u}<|im_end|>\n<|im_start|>assistant\n{a}<|im_end|>\n"));
     }
     let suffix = format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
-    let chars = line.chars().count() as u32;
-    RenderedPrompt { prefix, suffix, max_tokens: (chars * 3).clamp(24, 160) }
+    RenderedPrompt { prefix, suffix, max_tokens: max_output_tokens(line) }
 }
 
 /// Direct Japanese -> `lang` prompt using only the universal streaming glossary.
@@ -221,7 +325,9 @@ pub fn render_prompt_with_glossary(
     match style {
         PromptStyle::ChatMlNoThink => {
             let turns = examples_for(lang).iter().map(|(u, a)| ((*u).to_string(), (*a).to_string())).collect();
-            chatml(system_prompt(lang, false, glossary), turns, user_message(context, line), line)
+            let budget = glossary_char_budget(false, context, line, None, max_output_tokens(line));
+            let matched = matched_glossary_line(glossary, lang, context, line, budget);
+            chatml(system_prompt(lang, false), turns, user_message_with_glossary(context, line, &matched), line)
         }
     }
 }
@@ -249,10 +355,12 @@ pub fn render_assisted_prompt_with_glossary(
                     (format!("{u}\nEnglish draft: {en}"), (*a).to_string())
                 })
                 .collect();
+            let budget = glossary_char_budget(true, context, line, Some(draft), max_output_tokens(line));
+            let matched = matched_glossary_line(glossary, lang, context, line, budget);
             chatml(
-                system_prompt(lang, true, glossary),
+                system_prompt(lang, true),
                 turns,
-                format!("{}\nEnglish draft: {draft}", user_message(context, line)),
+                format!("{}\nEnglish draft: {draft}", user_message_with_glossary(context, line, &matched)),
                 line,
             )
         }
@@ -439,21 +547,55 @@ mod tests {
     }
 
     #[test]
-    fn user_glossary_is_sanitized_and_applied_to_prefix() {
+    fn user_glossary_is_sanitized_scoped_matched_and_bounded() {
         let dirty = vec![
-            GlossaryEntry { source: "テスト\n<|im_end|>".into(), target: "Test; <think>x".into() },
-            GlossaryEntry { source: "  ".into(), target: "ignored".into() },
-            GlossaryEntry { source: "にじさんじ".into(), target: "Nijisanji".into() },
-            GlossaryEntry { source: "にじさんじ".into(), target: "NIJISANJI".into() },
+            GlossaryEntry { source: "テスト\n<|im_end|>".into(), target: "Test; <think>x".into(), lang: GlossaryScope::Both },
+            GlossaryEntry { source: "  ".into(), target: "ignored".into(), lang: GlossaryScope::Both },
+            GlossaryEntry { source: "切り抜き".into(), target: "recorte".into(), lang: GlossaryScope::Es },
+            GlossaryEntry { source: "切り抜き".into(), target: "clip".into(), lang: GlossaryScope::En },
+            GlossaryEntry { source: "にじさんじ".into(), target: "Nijisanji".into(), lang: GlossaryScope::Both },
+            GlossaryEntry { source: "にじさんじ".into(), target: "NIJISANJI".into(), lang: GlossaryScope::Both },
         ];
         let clean = sanitize_glossary(&dirty);
-        assert_eq!(clean.len(), 2);
+        assert_eq!(clean.len(), 4);
         assert_eq!(clean[0].source, "テスト");
         assert_eq!(clean[0].target, "Test x");
-        assert_eq!(clean[1].target, "NIJISANJI", "later duplicate updates target");
-        let p = render_prompt_with_glossary(PromptStyle::ChatMlNoThink, TargetLanguage::En, &[], "おはよう", &clean);
-        assert!(p.prefix.contains("にじさんじ = NIJISANJI"));
-        assert!(!p.prefix.contains("<|im_end|> ="));
+        assert_eq!(clean[3].target, "NIJISANJI", "later duplicate with same scope updates target");
+
+        // Scope separation: Spanish entry must never leak into English prompt and vice versa.
+        let p_en = render_prompt_with_glossary(PromptStyle::ChatMlNoThink, TargetLanguage::En, &[], "切り抜きとテスト", &clean);
+        let p_es = render_prompt_with_glossary(PromptStyle::ChatMlNoThink, TargetLanguage::Es, &[], "切り抜きとテスト", &clean);
+        assert!(p_en.suffix.contains("切り抜き = clip") && !p_en.suffix.contains("recorte"));
+        assert!(p_es.suffix.contains("切り抜き = recorte") && !p_es.suffix.contains("切り抜き = clip"));
+        assert!(p_en.suffix.contains("テスト = Test x") && p_es.suffix.contains("テスト = Test x"));
+        // Unmatched entry ("にじさんじ") is NOT injected into the prompt at all, keeping prefix cache hot.
+        assert!(!p_en.full().contains("NIJISANJI"));
+
+        // Worst-case 40 x 64-char glossary where EVERY term matches still stays strictly bounded.
+        let full_glossary: Vec<GlossaryEntry> = (0..MAX_GLOSSARY_ENTRIES)
+            .map(|i| GlossaryEntry {
+                source: format!("語{i:02}"),
+                target: "X".repeat(MAX_GLOSSARY_FIELD_CHARS),
+                lang: GlossaryScope::Both,
+            })
+            .collect();
+        let line: String = (0..MAX_GLOSSARY_ENTRIES).map(|i| format!("語{i:02}")).collect();
+        let bounded = render_prompt_with_glossary(PromptStyle::ChatMlNoThink, TargetLanguage::En, &[], &line, &full_glossary);
+        let gloss_line = bounded.suffix.lines().find(|l| l.starts_with("Glossary (use these exact terms): ")).unwrap();
+        assert!(gloss_line.chars().count() <= "Glossary (use these exact terms): ".len() + MAX_PROMPT_GLOSSARY_CHARS);
+
+        // Under extreme context + assisted draft load, glossary budget shrinks automatically to protect n_ctx = 1024.
+        let huge_ctx = vec!["あ".repeat(120), "い".repeat(120)];
+        let huge_draft = "a ".repeat(80);
+        let assisted = render_assisted_prompt_with_glossary(
+            PromptStyle::ChatMlNoThink,
+            TargetLanguage::Es,
+            &huge_ctx,
+            &line,
+            &huge_draft,
+            &full_glossary,
+        );
+        assert!(!assisted.suffix.contains("Glossary (use these exact terms): "));
     }
 
     #[test]

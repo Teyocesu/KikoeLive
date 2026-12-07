@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   ackAfterPaint, api, formatBytes, LANG_LABEL, onApp, onPipeline,
-  type AppEvent, type Lang, type ModelState, type Phase, type PipelineEvent, type PipelineState,
+  type AppEvent, type GlossaryScope, type Lang, type ModelState, type Phase, type PipelineEvent, type PipelineState,
   type PipelineStats, type Settings, type Snapshot, type SourceInfo,
 } from "./api";
 import "./styles.css";
@@ -54,6 +54,7 @@ function App() {
   const [tab, setTab] = useState<PanelTab>("overlay");
   const [glossSrc, setGlossSrc] = useState("");
   const [glossDst, setGlossDst] = useState("");
+  const [glossScope, setGlossScope] = useState<GlossaryScope>("both");
   const initTabSet = useRef(false);
   const langRef = useRef<Lang>("en");
 
@@ -106,7 +107,10 @@ function App() {
   }, [refresh]);
 
   const running = phase === "running";
-  const busy = phase === "loading" || phase === "stopping";
+  const loading = phase === "loading";
+  const stopping = phase === "stopping";
+  const canStop = running || loading;
+  const busy = loading || stopping;
   const status = statusOf(phase, ps, detail);
 
   const required = useMemo(() => {
@@ -125,7 +129,7 @@ function App() {
 
   const toggle = async () => {
     setNotice(null);
-    try { running ? await api.stop() : await api.start(); } catch (e) { setNotice(String(e)); }
+    try { canStop ? await api.stop() : await api.start(); } catch (e) { setNotice(String(e)); }
   };
   const chooseLang = async (l: Lang) => {
     if (l === lang) return;
@@ -146,14 +150,17 @@ function App() {
     const source = glossSrc.trim();
     const target = glossDst.trim();
     if (!source || !target) return;
-    const next = [...settings.glossary.filter((g) => g.source !== source), { source, target }].slice(0, 40);
+    const next = [
+      ...settings.glossary.filter((g) => !(g.source === source && (g.lang ?? "both") === glossScope)),
+      { source, target, lang: glossScope },
+    ].slice(0, 40);
     setGlossSrc("");
     setGlossDst("");
     await patch({ glossary: next });
   };
-  const removeGlossary = async (source: string) => {
+  const removeGlossary = async (source: string, scope: GlossaryScope) => {
     if (!settings) return;
-    await patch({ glossary: settings.glossary.filter((g) => g.source !== source) });
+    await patch({ glossary: settings.glossary.filter((g) => !(g.source === source && (g.lang ?? "both") === scope)) });
   };
   const useExisting = async (m: ModelState) => {
     const picked = await open({
@@ -231,16 +238,16 @@ function App() {
 
           <button
             type="button"
-            className={`run-btn ${running ? "is-running" : ""}`}
-            disabled={busy || (!running && missing.length > 0)}
+            className={`run-btn ${canStop ? "is-running" : ""}`}
+            disabled={stopping || (!canStop && missing.length > 0)}
             onClick={() => void toggle()}
           >
-            {running ? (
+            {canStop ? (
               <>
                 <span className="glyph-stop" aria-hidden="true" />
                 <span>Stop</span>
               </>
-            ) : busy ? (
+            ) : stopping ? (
               <span>…</span>
             ) : (
               <>
@@ -497,6 +504,16 @@ function App() {
                 value={glossDst}
                 onChange={(e) => setGlossDst(e.target.value)}
               />
+              <select
+                className="gloss-scope"
+                aria-label="Target language"
+                value={glossScope}
+                onChange={(e) => setGlossScope(e.target.value as GlossaryScope)}
+              >
+                <option value="both">Both</option>
+                <option value="en">EN</option>
+                <option value="es">ES</option>
+              </select>
               <button
                 type="submit"
                 className="flat-btn"
@@ -507,27 +524,31 @@ function App() {
             </form>
             {settings.glossary.length === 0 ? (
               <p className="dim-text gloss-empty">
-                Add creator names, catchphrases, or game terms — applies live.
+                Add creator names (Both) or language-specific terms (EN / ES) — applies live.
               </p>
             ) : (
               <ul className="gloss-list">
-                {settings.glossary.map((g) => (
-                  <li key={g.source} className="gloss-row">
-                    <span className="gloss-pair">
-                      <span className="gloss-src" lang="ja">{g.source}</span>
-                      <span className="dim-text">→</span>
-                      <span className="gloss-dst">{g.target}</span>
-                    </span>
-                    <button
-                      type="button"
-                      className="text-btn"
-                      aria-label={`Remove ${g.source}`}
-                      onClick={() => void removeGlossary(g.source)}
-                    >
-                      Remove
-                    </button>
-                  </li>
-                ))}
+                {settings.glossary.map((g) => {
+                  const scope = g.lang ?? "both";
+                  return (
+                    <li key={`${g.source}-${scope}`} className="gloss-row">
+                      <span className="gloss-pair">
+                        <span className="gloss-src" lang="ja">{g.source}</span>
+                        <span className="dim-text">→</span>
+                        <span className="gloss-dst">{g.target}</span>
+                        {scope !== "both" && <span className="kbd-hint">{scope.toUpperCase()}</span>}
+                      </span>
+                      <button
+                        type="button"
+                        className="text-btn"
+                        aria-label={`Remove ${g.source}`}
+                        onClick={() => void removeGlossary(g.source, scope)}
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>

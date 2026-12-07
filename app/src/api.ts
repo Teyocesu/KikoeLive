@@ -9,7 +9,8 @@ export type Phase = "idle" | "loading" | "waiting_permission" | "running" | "sto
 export type PipelineState = "starting" | "listening" | "processing" | "falling_behind" | "recovering" | "stopped" | "failed";
 
 export interface OverlaySettings { visible: boolean; opacity: number; font_size: number; click_through: boolean }
-export interface GlossaryEntry { source: string; target: string }
+export type GlossaryScope = "both" | "en" | "es";
+export interface GlossaryEntry { source: string; target: string; lang: GlossaryScope }
 export interface Settings {
   target_language: Lang;
   show_japanese: boolean;

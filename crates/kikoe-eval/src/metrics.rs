@@ -251,21 +251,33 @@ fn fmt_s(s: &Summary) -> String {
     if s.n == 0 { "n/a".into() } else { format!("n={} median {:.0} / p95 {:.0} / max {:.0}", s.n, s.median, s.p95, s.max) }
 }
 
+fn fmt_lat_line(origin: &str, lang: &str, truth: &Summary, pipe: &Summary) -> String {
+    if truth.n > 0 {
+        format!("- {origin} -> subtitle (truth) ({lang}): {}\n", fmt_s(truth))
+    } else {
+        format!("- {origin} -> published (pipeline, no UI) ({lang}): {}\n", fmt_s(pipe))
+    }
+}
+
 pub fn pipeline_markdown(src: &str, an: &Analysis, st: &PipelineStats, stop: &StopReport) -> String {
     let mut md = format!("# Pipeline run: `{src}`\n\n");
-    fn pick<'a>(a: &'a Summary, b: &'a Summary) -> &'a Summary {
-        if a.n > 0 { a } else { b }
-    }
     md.push_str(&format!(
-        "- corpus CER (ASR vs truth): {:.3}\n- mean chrF en: {:?}, es: {:?}\n- speech start -> subtitle (en): {}\n- speech end -> subtitle (en): {}\n- speech start -> subtitle (es): {}\n- speech end -> subtitle (es): {}\n",
+        "- corpus CER (ASR vs truth): {:.3}\n- mean chrF en: {:?}, es: {:?}\n",
         an.corpus_cer,
         an.mean_chrf_en.map(|v| (v * 10.0).round() / 10.0),
         an.mean_chrf_es.map(|v| (v * 10.0).round() / 10.0),
-        fmt_s(pick(&an.latency_start_en, &st.latency.en.speech_start_to_subtitle_ms)),
-        fmt_s(pick(&an.latency_end_en, &st.latency.en.speech_end_to_subtitle_ms)),
-        fmt_s(pick(&an.latency_start_es, &st.latency.es.speech_start_to_subtitle_ms)),
-        fmt_s(pick(&an.latency_end_es, &st.latency.es.speech_end_to_subtitle_ms))
     ));
+    md.push_str(&fmt_lat_line("speech start", "en", &an.latency_start_en, &st.latency.en.speech_start_to_subtitle_ms));
+    md.push_str(&fmt_lat_line("speech end", "en", &an.latency_end_en, &st.latency.en.speech_end_to_subtitle_ms));
+    md.push_str(&fmt_lat_line("speech start", "es", &an.latency_start_es, &st.latency.es.speech_start_to_subtitle_ms));
+    md.push_str(&fmt_lat_line("speech end", "es", &an.latency_end_es, &st.latency.es.speech_end_to_subtitle_ms));
+    if st.latency.en.ui_ms.n > 0 || st.latency.es.ui_ms.n > 0 {
+        md.push_str(&format!(
+            "- UI render ack ms en: {} | es: {}\n",
+            fmt_s(&st.latency.en.ui_ms),
+            fmt_s(&st.latency.es.ui_ms)
+        ));
+    }
     md.push_str(&format!(
         "- ASR ms: {}\n- MT ms en: {} | es: {}\n- MT queue wait en: {} | es: {}\n",
         fmt_s(&st.latency.asr_ms),
@@ -337,5 +349,21 @@ mod tests {
     fn cer_ignores_punctuation() {
         assert_eq!(cer_counts("全然怖くないし", "全然怖くないし。"), (0, 7));
         assert_eq!(cer_counts("全然怖いし", "全然怖くないし").0, 2);
+    }
+
+    #[test]
+    fn latency_labels_are_chosen_per_metric() {
+        let mut an = Analysis::default();
+        an.latency_start_en = summarize(vec![1000.0]);
+        an.latency_end_en = summarize(vec![500.0]);
+        let mut st = PipelineStats::default();
+        st.latency.es.speech_start_to_subtitle_ms = summarize(vec![1200.0]);
+        st.latency.es.speech_end_to_subtitle_ms = summarize(vec![900.0]);
+        let stop = StopReport { stop_ms: 50.0, threads_joined: true, discarded_segments: 0, discarded_translations: 0 };
+        let md = pipeline_markdown("test", &an, &st, &stop);
+        assert!(md.contains("speech start -> subtitle (truth) (en): n=1"));
+        assert!(md.contains("speech end -> subtitle (truth) (en): n=1"));
+        assert!(md.contains("speech start -> published (pipeline, no UI) (es): n=1"));
+        assert!(md.contains("speech end -> published (pipeline, no UI) (es): n=1"));
     }
 }
