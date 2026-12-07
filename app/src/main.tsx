@@ -1,6 +1,6 @@
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   api, formatBytes, LANG_LABEL, onApp, onPipeline,
   type AppEvent, type GlossaryScope, type Lang, type ModelState, type Phase, type PipelineEvent, type PipelineState,
@@ -175,32 +175,18 @@ function App() {
   };
   const exportGlossaryFile = async () => {
     if (!settings || settings.glossary.length === 0) return;
-    const dest = await save({
-      title: "Export glossary profile",
-      defaultPath: "kikoelive-glossary.json",
-      filters: [{ name: "JSON", extensions: ["json"] }],
-    });
-    if (typeof dest === "string") {
-      try {
-        await api.exportGlossary(dest);
-      } catch (e) {
-        setNotice(String(e));
-      }
+    try {
+      await api.exportGlossary();
+    } catch (e) {
+      setNotice(String(e));
     }
   };
   const importGlossaryFile = async () => {
-    const picked = await open({
-      multiple: false,
-      directory: false,
-      title: "Import glossary JSON (merges with current list)",
-      filters: [{ name: "JSON", extensions: ["json"] }],
-    });
-    if (typeof picked === "string") {
-      try {
-        setSettings(await api.importGlossary(picked, true));
-      } catch (e) {
-        setNotice(String(e));
-      }
+    try {
+      const updated = await api.importGlossary(true);
+      if (updated) setSettings(updated);
+    } catch (e) {
+      setNotice(String(e));
     }
   };
   const useExisting = async (m: ModelState) => {
