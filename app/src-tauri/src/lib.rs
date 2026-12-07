@@ -571,10 +571,19 @@ fn start_session(app: &AppHandle, sid: u64, cancel: &AtomicBool) -> Result<(), (
     if !set_loading(app, sid, cancel, "Loading speech recognition…") {
         return Ok(());
     }
+    let use_gpu = settings.use_gpu && (cfg!(feature = "cuda") || cfg!(feature = "metal"));
+    let logical_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+    let asr_threads = if use_gpu {
+        (logical_cpus / 2).clamp(2, 8) as i32
+    } else {
+        // Leave headroom for concurrent CPU MT worker to avoid thrashing physical cores.
+        (logical_cpus / 2).clamp(2, 6) as i32
+    };
+    let mt_threads = if use_gpu { 0 } else { (logical_cpus / 2).clamp(2, 6) as i32 };
     let asr = WhisperAsr::load(WhisperConfig {
         model_path: asr_path.unwrap(),
-        use_gpu: settings.use_gpu,
-        threads: std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(2, 8) as i32).unwrap_or(4),
+        use_gpu,
+        threads: asr_threads,
         beam_size: 1,
         initial_prompt: None,
     })
@@ -589,10 +598,10 @@ fn start_session(app: &AppHandle, sid: u64, cancel: &AtomicBool) -> Result<(), (
     let translator = WorkerTranslator::new(WorkerConfig {
         exe,
         models: worker_models,
-        gpu_layers: if settings.use_gpu { 999 } else { 0 },
+        gpu_layers: if use_gpu { 999 } else { 0 },
         n_ctx: 1024,
-        threads: 0,
-        request_timeout: Duration::from_secs(20),
+        threads: mt_threads,
+        request_timeout: Duration::from_secs(if use_gpu { 20 } else { 35 }),
         load_timeout: Duration::from_secs(180),
     });
 
@@ -617,8 +626,10 @@ fn start_session(app: &AppHandle, sid: u64, cancel: &AtomicBool) -> Result<(), (
         let _ = app2.emit(EVT_PIPELINE, &e);
     });
     let glossary = st.inner.lock().unwrap().settings.glossary.clone();
+    let mut cfg = if use_gpu { PipelineConfig::default() } else { PipelineConfig::for_cpu() };
+    cfg.glossary = glossary;
     let handle = PipelineHandle::start(
-        PipelineConfig { glossary, ..PipelineConfig::default() },
+        cfg,
         clock,
         capture,
         Engines { vad: Box::new(vad), asr: Box::new(asr), translator: Box::new(translator) },

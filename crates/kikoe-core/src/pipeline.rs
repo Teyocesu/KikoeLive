@@ -140,6 +140,18 @@ impl Default for PipelineConfig {
     }
 }
 
+impl PipelineConfig {
+    /// Relaxed staleness windows for CPU-only execution where ASR + MT take ~4-6 s
+    /// combined, while still keeping queues bounded so lag cannot grow forever.
+    pub fn for_cpu() -> Self {
+        Self {
+            max_asr_age_ms: 12_000,
+            max_mt_age_ms: 18_000,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PipelineState {
