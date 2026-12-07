@@ -315,11 +315,16 @@ function App() {
           </div>
         )}
 
-        {cpuHeavyAsr && !running && (
+        {cpuHeavyAsr && !running && !busy && (
           <div className="missing-row cpu-tip">
             <span>CPU mode: Whisper small is ~4× faster than large-v3-turbo.</span>
             {smallAsr?.status === "installed" ? (
-              <button type="button" className="text-btn" onClick={() => void patch({ asr_model: "whisper-small-q5_1" })}>
+              <button
+                type="button"
+                className="text-btn"
+                disabled={running || busy}
+                onClick={() => void patch({ asr_model: "whisper-small-q5_1" })}
+              >
                 Switch to small
               </button>
             ) : (
@@ -378,7 +383,7 @@ function App() {
             className="refresh-btn"
             title="Refresh output devices"
             aria-label="Refresh output devices"
-            disabled={running}
+            disabled={running || busy}
             onClick={() => api.sources().then(setSources).catch((e) => setNotice(String(e)))}
           >
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
@@ -768,13 +773,13 @@ function App() {
               <span className="mono">
                 {activeAsrName} · {effectiveGpu ? snap.gpu_backend.toUpperCase() : "CPU"} · v{snap.version}
               </span>
-              <label className={`diag-gpu ${running || snap.gpu_backend === "cpu" ? "is-disabled" : ""}`}>
+              <label className={`diag-gpu ${running || busy || snap.gpu_backend === "cpu" ? "is-disabled" : ""}`}>
                 <span>GPU</span>
-                <span className={`switch ${running || snap.gpu_backend === "cpu" ? "is-disabled" : ""}`}>
+                <span className={`switch ${running || busy || snap.gpu_backend === "cpu" ? "is-disabled" : ""}`}>
                   <input
                     id="gpu-chk"
                     type="checkbox"
-                    disabled={running || snap.gpu_backend === "cpu"}
+                    disabled={running || busy || snap.gpu_backend === "cpu"}
                     checked={effectiveGpu}
                     onChange={(e) => void patch({ use_gpu: e.target.checked })}
                   />
