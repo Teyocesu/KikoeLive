@@ -1,18 +1,24 @@
 # HANDOFF.md — current state (2026-12-06)
 
-Default branch is `main` (`9090a79`, PRs #1–#3 merged 5/5 CI green).
-Two follow-up PRs are open and ready for owner review/merge (neither touches `main` directly):
-* **PR #4 (`fix/pr-review-findings`, 5/5 CI green):** fixes all 5 remaining items from the independent static review of PRs #1–#3 (per-line matched & token-budgeted glossary, `Both/EN/ES` scoping, `Stop` during `Phase::Loading` + serialized sessions, strict overlay segment pairing, honest `published (pipeline, no UI)` latency labels) + 3 second-review edge cases (EVIDENCE §14).
-* **PR #5 (`feat/tests-soak-audit`, targeting `fix/pr-review-findings`):** deterministic Rust `SessionMachine` tests (6) + native Node 24 frontend overlay/glossary tests (7) wired into CI, `--glossary` support in `kikoe-eval`, full CUDA benchmarks (FLEURS + conversational + 40-entry scoped glossary), 9-minute real-time CUDA soak test with 5 EN↔ES switches + forced `kikoe-mt.exe` crash recovery, `clippy --workspace --all-targets -- -D warnings` clean (0 warnings), security audit (`opacity.is_finite()` guard), and freshly rebuilt portable CUDA package (EVIDENCE §15).
+Primary supported target: **Windows 11 x64** (unsigned portable & NSIS test builds; macOS compiles & passes unit tests in CI `macos-26`, runtime on physical Mac hardware remains out of scope without a Mac).
+Active feature stack (4 clean branches/PRs on top of `main` `3f3ff47`):
+1. `feat/1-bounded-history`: 10-minute / 120-line in-memory-only subtitle history + one-click Copy & Clear (`app/src/history.ts`, 4 new Node 24 tests).
+2. `feat/2-glossary-json`: secure JSON glossary Import/Export via native dialogs (`export_glossary` / `import_glossary`, 64 KB cap, `sanitize_glossary`, 2 new Rust tests).
+3. `feat/3-cpu-mode`: ASR model selector (`whisper-small-q5_1` vs `large-v3-turbo`), `PipelineConfig::for_cpu()`, balanced CPU thread caps, and CPU-mode UI guidance (verified `Qwen3.5-4B` CPU at **1.9–2.1 s/line**).
+4. `feat/4-win11-app-capture`: Windows 11 per-app WASAPI Process Loopback (`IAudioSessionManager2` + `ActivateAudioInterfaceAsync` / `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`, verified live on Windows 11 with 8 detected audio apps).
 
 ## What exists and works (Windows 11, Ryzen 7 7735HS, RTX 4050 — the target PC)
 * **KikoeLive desktop app** (Tauri 2 + React + Rust): main window + floating
   overlay with persisted monitor-validated bounds & click-through lock; system
   tray + fail-soft global hotkeys (`Ctrl+Alt+O`, `Ctrl+Alt+L`); Start/Stop
-  (including Stop during `Loading`); live English ↔ Español switching; optional
-  Japanese line; live creator-agnostic user glossary (`Both / EN / ES`, up to 40
-  sanitized entries, matched per utterance and token-budgeted within `n_ctx = 1024`);
-  model manager (pinned downloads, SHA-256, reuse existing files); diagnostics.
+  (including Stop during `Loading` and idempotent repeated `Stop`); live
+  English ↔ Español switching; optional Japanese line; 10-min bounded in-memory
+  history with one-click Copy; Windows 11 per-app audio capture + system-wide
+  WASAPI loopback; live creator-agnostic user glossary (`Both / EN / ES`, up to
+  40 sanitized entries, JSON Import/Export, matched per utterance and
+  token-budgeted within `n_ctx = 1024`); selectable ASR model (`large-v3-turbo`
+  for GPU, `small` for CPU-only PCs); model manager (pinned downloads, SHA-256,
+  reuse existing files); diagnostics.
   Portable test build: `dist\windows\KikoeLive\KikoeLive.exe` (unsigned, CUDA 12.9).
 * **Pipeline** (`crates/kikoe-core`): WASAPI loopback → resample 16 kHz →
   Silero VAD → segmenter → Whisper large-v3-turbo (CUDA) → acoustic/duration
