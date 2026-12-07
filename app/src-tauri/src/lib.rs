@@ -650,6 +650,9 @@ fn stop_inner(app: AppHandle) -> Result<(), String> {
     let (handle, stop_sid) = {
         let state = app.state::<AppState>();
         let mut g = state.inner.lock().unwrap();
+        if g.phase == Phase::Stopping || (g.stop_pending && g.pipeline.is_none()) {
+            return Ok(());
+        }
         g.session_id += 1;
         let sid = g.session_id;
         if let Some(c) = g.start_cancel.take() {
