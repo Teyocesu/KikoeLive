@@ -7,7 +7,6 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "dialog:allow-open",
-    "dialog:allow-save",
     "allow-get-snapshot",
     "allow-list-sources",
     "allow-set-language",

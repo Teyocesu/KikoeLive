@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 use crate::models::ModelState;
@@ -168,60 +169,103 @@ struct SettingsPatch {
 fn update_settings(app: AppHandle, state: State<'_, AppState>, patch: SettingsPatch) -> Result<Settings, String> {
     let settings = {
         let mut g = state.inner.lock().unwrap();
+        let mut next = g.settings.clone();
+        let mut overlay_changed = false;
+        let mut glossary_changed = false;
         if let Some(v) = patch.show_japanese {
-            g.settings.show_japanese = v;
+            next.show_japanese = v;
         }
         if let Some(v) = patch.source_id {
-            g.settings.source_id = v.filter(|s| !s.trim().is_empty());
+            next.source_id = v.filter(|s| !s.trim().is_empty());
         }
         if let Some(v) = patch.use_gpu {
-            g.settings.use_gpu = v;
+            next.use_gpu = v;
         }
         if let Some(id) = patch.asr_model {
             let spec = models::spec_for(&id)?;
             if spec.kind != ModelKind::Asr {
                 return Err("not a speech recognition model".into());
             }
-            g.settings.asr_model = id;
+            next.asr_model = id;
         }
         if let Some(o) = patch.overlay {
-            g.settings.overlay.visible = o.visible;
+            next.overlay.visible = o.visible;
             if o.opacity.is_finite() {
-                g.settings.overlay.opacity = o.opacity.clamp(0.0, 1.0);
+                next.overlay.opacity = o.opacity.clamp(0.0, 1.0);
             }
-            g.settings.overlay.font_size = o.font_size.clamp(14, 72);
-            g.settings.overlay.click_through = o.click_through;
-            if let Some(w) = app.get_webview_window("overlay") {
-                let _ = w.set_ignore_cursor_events(g.settings.overlay.click_through);
-                let _ = if g.settings.overlay.visible { w.show() } else { w.hide() };
-            }
+            next.overlay.font_size = o.font_size.clamp(14, 72);
+            next.overlay.click_through = o.click_through;
+            overlay_changed = true;
         }
         if let Some(entries) = patch.glossary {
-            let clean = sanitize_glossary(&entries);
-            g.settings.glossary = clean.clone();
-            if let Some(p) = g.pipeline.as_ref() {
-                p.set_glossary(clean);
-            }
+            next.glossary = sanitize_glossary(&entries);
+            glossary_changed = true;
         }
-        g.settings.save()?;
-        g.settings.clone()
+        // Persist before mutating live state so a failed save never leaves memory/pipeline diverged.
+        next.save()?;
+        g.settings = next.clone();
+        if overlay_changed && let Some(w) = app.get_webview_window("overlay") {
+            let _ = w.set_ignore_cursor_events(g.settings.overlay.click_through);
+            let _ = if g.settings.overlay.visible { w.show() } else { w.hide() };
+        }
+        if glossary_changed && let Some(p) = g.pipeline.as_ref() {
+            p.set_glossary(g.settings.glossary.clone());
+        }
+        next
     };
     emit_app(&app, AppEvent::Settings { settings: settings.clone() });
     Ok(settings)
 }
 
+/// Export the current glossary to a user-approved destination chosen via a
+/// backend-owned native Save dialog (never accepting an arbitrary path from JS).
 #[tauri::command]
-fn export_glossary(state: State<'_, AppState>, path: String) -> Result<usize, String> {
-    let entries = state.inner.lock().unwrap().settings.glossary.clone();
-    let p = PathBuf::from(path.trim().trim_matches('"'));
-    settings::save_glossary_file(&p, &entries)
+async fn export_glossary(app: AppHandle) -> Result<Option<usize>, String> {
+    let entries = app.state::<AppState>().inner.lock().unwrap().settings.glossary.clone();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let app_for_dialog = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app_for_dialog
+            .dialog()
+            .file()
+            .set_title("Export glossary profile")
+            .set_file_name("kikoelive-glossary.json")
+            .add_filter("JSON", &["json"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = file_path.into_path().map_err(|e| e.to_string())?;
+    settings::save_glossary_file(&path, &entries).map(Some)
 }
 
+/// Import a glossary from a user-approved file chosen via a backend-owned native
+/// Open dialog. Persists settings before updating in-memory state or the live pipeline.
 #[tauri::command]
-fn import_glossary(app: AppHandle, state: State<'_, AppState>, path: String, merge: bool) -> Result<Settings, String> {
-    let p = PathBuf::from(path.trim().trim_matches('"'));
-    let incoming = settings::load_glossary_file(&p)?;
+async fn import_glossary(app: AppHandle, merge: bool) -> Result<Option<Settings>, String> {
+    let app_for_dialog = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app_for_dialog
+            .dialog()
+            .file()
+            .set_title("Import glossary JSON")
+            .add_filter("JSON", &["json"])
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = file_path.into_path().map_err(|e| e.to_string())?;
+    let incoming = settings::load_glossary_file(&path)?;
     let settings = {
+        let state = app.state::<AppState>();
         let mut g = state.inner.lock().unwrap();
         let combined = if merge {
             let mut v = g.settings.glossary.clone();
@@ -230,15 +274,18 @@ fn import_glossary(app: AppHandle, state: State<'_, AppState>, path: String, mer
         } else {
             incoming
         };
-        g.settings.glossary = combined.clone();
+        let mut next = g.settings.clone();
+        next.glossary = combined.clone();
+        // Persist first: if saving fails, neither `g.settings` nor the live translator changes.
+        next.save()?;
+        g.settings = next.clone();
         if let Some(pipe) = g.pipeline.as_ref() {
             pipe.set_glossary(combined);
         }
-        g.settings.save()?;
-        g.settings.clone()
+        next
     };
     emit_app(&app, AppEvent::Settings { settings: settings.clone() });
-    Ok(settings)
+    Ok(Some(settings))
 }
 
 fn reset_overlay_inner(app: &AppHandle) -> Result<(), String> {

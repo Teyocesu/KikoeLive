@@ -120,13 +120,13 @@ export const api = {
     const p = getPreview();
     return p ? (await p).devPreviewApi.updateSettings(patch) : invoke<Settings>("update_settings", { patch });
   },
-  exportGlossary: async (path: string): Promise<number> => {
+  exportGlossary: async (): Promise<number | null> => {
     const p = getPreview();
-    return p ? 0 : invoke<number>("export_glossary", { path });
+    return p ? null : invoke<number | null>("export_glossary");
   },
-  importGlossary: async (path: string, merge = true): Promise<Settings> => {
+  importGlossary: async (merge = true): Promise<Settings | null> => {
     const p = getPreview();
-    return p ? (await p).devPreviewApi.updateSettings({}) : invoke<Settings>("import_glossary", { path, merge });
+    return p ? null : invoke<Settings | null>("import_glossary", { merge });
   },
   resetOverlay: async (): Promise<void> => {
     const p = getPreview();
