@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use kikoe_core::lang::TargetLanguage;
-use kikoe_core::models::{DEFAULT_ASR_ID, VerifiedRecord};
+use kikoe_core::models::{CPU_ASR_ID, DEFAULT_ASR_ID, VerifiedRecord};
 use kikoe_core::translate::{GlossaryEntry, sanitize_glossary};
 use serde::{Deserialize, Serialize};
 
@@ -92,12 +92,13 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
+        let has_gpu_backend = cfg!(feature = "cuda") || cfg!(feature = "metal");
         Self {
             target_language: TargetLanguage::En,
             show_japanese: true,
             source_id: None,
-            asr_model: DEFAULT_ASR_ID.into(),
-            use_gpu: true,
+            asr_model: if has_gpu_backend { DEFAULT_ASR_ID } else { CPU_ASR_ID }.into(),
+            use_gpu: has_gpu_backend,
             overlay: OverlaySettings::default(),
             glossary: Vec::new(),
             model_paths: HashMap::new(),

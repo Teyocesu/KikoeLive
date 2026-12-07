@@ -220,6 +220,10 @@ function App() {
   const visibleModels = models.filter(
     (m) => m.kind !== "translator" || required.some((r) => r.id === m.id) || m.status === "installed"
   );
+  const effectiveGpu = settings.use_gpu && snap.gpu_backend !== "cpu";
+  const smallAsr = models.find((m) => m.id === "whisper-small-q5_1");
+  const cpuHeavyAsr = !effectiveGpu && settings.asr_model === "whisper-large-v3-turbo-q5_0";
+  const activeAsrName = models.find((m) => m.id === settings.asr_model)?.display_name ?? settings.asr_model;
 
   const [latest, ...history] = lines;
   const opacityPct = Math.round(settings.overlay.opacity * 100);
@@ -305,6 +309,26 @@ function App() {
           </div>
         )}
 
+        {cpuHeavyAsr && !running && !busy && (
+          <div className="missing-row cpu-tip">
+            <span>CPU mode: Whisper small is ~4× faster than large-v3-turbo.</span>
+            {smallAsr?.status === "installed" ? (
+              <button
+                type="button"
+                className="text-btn"
+                disabled={running || busy}
+                onClick={() => void patch({ asr_model: "whisper-small-q5_1" })}
+              >
+                Switch to small
+              </button>
+            ) : (
+              <button type="button" className="text-btn" onClick={() => setTab("models")}>
+                Models
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="output-row">
           <label className="field-label" htmlFor="src">Output</label>
           <div className="output-control">
@@ -337,7 +361,7 @@ function App() {
             className="refresh-btn"
             title="Refresh output devices"
             aria-label="Refresh output devices"
-            disabled={running}
+            disabled={running || busy}
             onClick={() => api.sources().then(setSources).catch((e) => setNotice(String(e)))}
           >
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
@@ -659,7 +683,22 @@ function App() {
                       </div>
                       <div className="model-ctrl">
                         {m.status === "installed" && !active && (
-                          <span className="ready-text">Ready{m.external ? " (disk)" : ""}</span>
+                          m.kind === "asr" ? (
+                            settings.asr_model === m.id ? (
+                              <span className="ready-text">Active</span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="flat-btn"
+                                disabled={running || busy}
+                                onClick={() => void patch({ asr_model: m.id })}
+                              >
+                                Use
+                              </button>
+                            )
+                          ) : (
+                            <span className="ready-text">Ready{m.external ? " (disk)" : ""}</span>
+                          )
                         )}
                         {m.status === "needs_verification" && !active && <span className="dim-text">Verifying</span>}
                         {(m.status === "missing" || m.status === "invalid") && !active && (
@@ -710,16 +749,16 @@ function App() {
           <div className="tab-panel" role="tabpanel">
             <div className="diag-top">
               <span className="mono">
-                Whisper · {settings.use_gpu ? snap.gpu_backend.toUpperCase() : "CPU"} · v{snap.version}
+                {activeAsrName} · {effectiveGpu ? snap.gpu_backend.toUpperCase() : "CPU"} · v{snap.version}
               </span>
-              <label className={`diag-gpu ${running ? "is-disabled" : ""}`}>
+              <label className={`diag-gpu ${running || busy || snap.gpu_backend === "cpu" ? "is-disabled" : ""}`}>
                 <span>GPU</span>
-                <span className={`switch ${running ? "is-disabled" : ""}`}>
+                <span className={`switch ${running || busy || snap.gpu_backend === "cpu" ? "is-disabled" : ""}`}>
                   <input
                     id="gpu-chk"
                     type="checkbox"
-                    disabled={running}
-                    checked={settings.use_gpu}
+                    disabled={running || busy || snap.gpu_backend === "cpu"}
+                    checked={effectiveGpu}
                     onChange={(e) => void patch({ use_gpu: e.target.checked })}
                   />
                   <span className="switch-track" />

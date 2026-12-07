@@ -85,7 +85,7 @@ pub const CATALOG: &[ModelSpec] = &[
         format: ModelFormat::Ggml,
         serves: &[],
         prompt_style: None,
-        notes: "Smaller, less accurate ASR for low-memory machines.",
+        notes: "Smaller, ~4x faster ASR recommended for CPU-only or low-memory machines.",
     },
     ModelSpec {
         id: "silero-vad-v6.2.0",
@@ -150,6 +150,7 @@ pub const DEFAULT_TRANSLATOR_ID: &str = "qwen3.5-4b-q4_k_m";
 /// Route for Spanish subtitles, chosen from the measurements in EVIDENCE.md.
 pub const DEFAULT_SPANISH_ROUTE: crate::translate::Route = crate::translate::Route::Direct;
 pub const DEFAULT_ASR_ID: &str = "whisper-large-v3-turbo-q5_0";
+pub const CPU_ASR_ID: &str = "whisper-small-q5_1";
 pub const DEFAULT_VAD_ID: &str = "silero-vad-v6.2.0";
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
