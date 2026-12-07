@@ -381,12 +381,15 @@ impl PipelineHandle {
     }
 
     /// The UI reports when it actually rendered a subtitle (for UI latency).
+    /// Consumes the matching publication entry so duplicate acks never double-count.
     pub fn record_ui_ack(&self, seg_id: u64, lang: TargetLanguage) {
         let now = self.shared.clock.now_ns();
-        let published = self.shared.published.lock().unwrap();
-        if let Some((_, l, t)) = published.iter().find(|(id, l, _)| *id == seg_id && *l == lang) {
-            let ms = now.saturating_sub(*t) as f64 / 1e6;
-            self.shared.latency.lock().unwrap().record_ui(*l, ms);
+        let mut published = self.shared.published.lock().unwrap();
+        if let Some(pos) = published.iter().position(|(id, l, _)| *id == seg_id && *l == lang) {
+            let (_, l, t) = published.remove(pos).unwrap();
+            drop(published);
+            let ms = now.saturating_sub(t) as f64 / 1e6;
+            self.shared.latency.lock().unwrap().record_ui(l, ms);
         }
     }
 
@@ -658,12 +661,13 @@ fn mt_thread(s: Arc<Shared>, mut t: Box<dyn TranslationEngine>) {
             return true;
         }
         // back off between failed attempts so a broken model does not spin
-        if let Some(at) = last_prepare_attempt {
-            if prepared.is_none() && !s.stopping() {
-                let wait = Duration::from_secs(2).saturating_sub(at.elapsed());
-                if !wait.is_zero() {
-                    std::thread::sleep(wait);
-                }
+        if let Some(at) = last_prepare_attempt
+            && prepared.is_none()
+            && !s.stopping()
+        {
+            let wait = Duration::from_secs(2).saturating_sub(at.elapsed());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
             }
         }
         last_prepare_attempt = Some(Instant::now());
@@ -677,7 +681,7 @@ fn mt_thread(s: Arc<Shared>, mut t: Box<dyn TranslationEngine>) {
     };
 
     let (lang0, _) = s.lang.current();
-    ensure(&*s, t.as_mut(), &mut prepared, lang0);
+    ensure(&s, t.as_mut(), &mut prepared, lang0);
 
     loop {
         let job = match s.mt_q.pop_timeout(Duration::from_millis(100)) {
@@ -690,7 +694,7 @@ fn mt_thread(s: Arc<Shared>, mut t: Box<dyn TranslationEngine>) {
                 let (lang, _) = s.lang.current();
                 if prepared.is_some() && prepared != Some(lang) {
                     s.counters.lock().unwrap().language_switches += 1;
-                    ensure(&*s, t.as_mut(), &mut prepared, lang);
+                    ensure(&s, t.as_mut(), &mut prepared, lang);
                 }
                 continue;
             }
@@ -700,7 +704,7 @@ fn mt_thread(s: Arc<Shared>, mut t: Box<dyn TranslationEngine>) {
             break;
         }
         s.mt_busy.store(true, Ordering::Release);
-        translate_job(&*s, t.as_mut(), &switch, &mut prepared, &mut ensure, job);
+        translate_job(&s, t.as_mut(), &switch, &mut prepared, &mut ensure, job);
         s.mt_busy.store(false, Ordering::Release);
     }
     s.mt_busy.store(false, Ordering::Release);
@@ -845,6 +849,7 @@ pub fn translate_line(
     translate_line_with_glossary(t, style, lang, spanish_route, context, ja, &[], cancel)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn translate_line_with_glossary(
     t: &mut dyn TranslationEngine,
     style: PromptStyle,

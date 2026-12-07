@@ -2,10 +2,11 @@ import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "r
 import { createRoot } from "react-dom/client";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  ackAfterPaint, api, formatBytes, LANG_LABEL, onApp, onPipeline,
+  api, formatBytes, LANG_LABEL, onApp, onPipeline,
   type AppEvent, type GlossaryScope, type Lang, type ModelState, type Phase, type PipelineEvent, type PipelineState,
   type PipelineStats, type Settings, type Snapshot, type SourceInfo,
 } from "./api";
+import { entryScope, removeGlossaryEntry, upsertGlossary } from "./glossary";
 import "./styles.css";
 
 interface Line { seg: number; ja: string; text?: string; lang?: Lang; note?: string }
@@ -65,6 +66,16 @@ function App() {
     api.sources().then(setSources).catch((e) => setNotice(String(e)));
   }, []);
 
+  const applyLanguage = useCallback((l: Lang) => {
+    setLang(l);
+    langRef.current = l;
+    setLines((ls) =>
+      ls
+        .filter((x) => x.text !== undefined) // drop in-flight untranslated lines from the previous language
+        .map((x) => (x.lang !== l ? { ...x, note: LANG_LABEL[l] } : x))
+    );
+  }, []);
+
   useEffect(() => {
     void refresh();
     const subs = [
@@ -72,7 +83,7 @@ function App() {
         if (e.kind === "phase") { setPhase(e.phase); setDetail(e.detail); if (e.phase !== "running") setPs(null); }
         else if (e.kind === "models") setModels(e.models);
         else if (e.kind === "settings") setSettings(e.settings);
-        else if (e.kind === "language") { setLang(e.lang); langRef.current = e.lang; }
+        else if (e.kind === "language") applyLanguage(e.lang);
         else if (e.kind === "download") {
           setDls((d) => ({ ...d, [e.id]: { state: e.state, downloaded: e.downloaded, total: e.total, bps: e.bytes_per_sec, error: e.error } }));
         }
@@ -92,9 +103,9 @@ function App() {
           case "translation":
             if (e.lang !== langRef.current) break; // never show a line under the wrong language
             setLines((l) => l.map((x) => (x.seg === e.seg_id ? { ...x, text: e.text, lang: e.lang, note: undefined } : x)));
-            ackAfterPaint(e.seg_id, e.lang);
             break;
           case "translation_skipped":
+            if (e.lang !== langRef.current) break;
             setLines((l) => l.map((x) => (x.seg === e.seg_id && !x.text ? { ...x, note: "skipped" } : x)));
             break;
           case "error":
@@ -104,7 +115,7 @@ function App() {
       }),
     ];
     return () => { subs.forEach((p) => p.then((u) => u())); };
-  }, [refresh]);
+  }, [refresh, applyLanguage]);
 
   const running = phase === "running";
   const loading = phase === "loading";
@@ -133,12 +144,7 @@ function App() {
   };
   const chooseLang = async (l: Lang) => {
     if (l === lang) return;
-    setLang(l); langRef.current = l;
-    setLines((ls) =>
-      ls
-        .filter((x) => x.text !== undefined) // drop in-flight untranslated lines from the previous language
-        .map((x) => (x.lang !== l ? { ...x, note: LANG_LABEL[l] } : x))
-    );
+    applyLanguage(l);
     try { await api.setLanguage(l); } catch (e) { setNotice(String(e)); }
   };
   const patch = async (p: Parameters<typeof api.updateSettings>[0]) => {
@@ -147,20 +153,15 @@ function App() {
   const addGlossary = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settings) return;
-    const source = glossSrc.trim();
-    const target = glossDst.trim();
-    if (!source || !target) return;
-    const next = [
-      ...settings.glossary.filter((g) => !(g.source === source && (g.lang ?? "both") === glossScope)),
-      { source, target, lang: glossScope },
-    ].slice(0, 40);
+    const next = upsertGlossary(settings.glossary, glossSrc, glossDst, glossScope);
+    if (!next) return;
     setGlossSrc("");
     setGlossDst("");
     await patch({ glossary: next });
   };
   const removeGlossary = async (source: string, scope: GlossaryScope) => {
     if (!settings) return;
-    await patch({ glossary: settings.glossary.filter((g) => !(g.source === source && (g.lang ?? "both") === scope)) });
+    await patch({ glossary: removeGlossaryEntry(settings.glossary, source, scope) });
   };
   const useExisting = async (m: ModelState) => {
     const picked = await open({
@@ -529,7 +530,7 @@ function App() {
             ) : (
               <ul className="gloss-list">
                 {settings.glossary.map((g) => {
-                  const scope = g.lang ?? "both";
+                  const scope = entryScope(g);
                   return (
                     <li key={`${g.source}-${scope}`} className="gloss-row">
                       <span className="gloss-pair">

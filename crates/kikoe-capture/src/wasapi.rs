@@ -346,10 +346,10 @@ fn capture_thread(
         }
         if follow_default && !reopen && last_default_check.elapsed() >= DEFAULT_CHECK_EVERY {
             last_default_check = Instant::now();
-            if let Ok(d) = unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole) } {
-                if device_id(&d).ok().as_deref() != Some(session.info.id.as_str()) {
-                    reopen = true;
-                }
+            if let Ok(d) = unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole) }
+                && device_id(&d).ok().as_deref() != Some(session.info.id.as_str())
+            {
+                reopen = true;
             }
         }
         if reopen {

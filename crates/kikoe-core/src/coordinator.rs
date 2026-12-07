@@ -66,11 +66,11 @@ impl SubtitleCoordinator {
             self.stats.stale_epoch += 1;
             return Err(RejectReason::StaleEpoch);
         }
-        if let Some(guess) = guess_latin_language(text) {
-            if guess != job.0 {
-                self.stats.wrong_language += 1;
-                return Err(RejectReason::WrongLanguage);
-            }
+        if let Some(guess) = guess_latin_language(text)
+            && guess != job.0
+        {
+            self.stats.wrong_language += 1;
+            return Err(RejectReason::WrongLanguage);
         }
         if seg_id < self.last_translation_seg {
             self.stats.out_of_order += 1;

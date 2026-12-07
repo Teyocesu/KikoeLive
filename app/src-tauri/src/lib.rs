@@ -6,6 +6,7 @@
 //! starts is its own bundled translation worker (`kikoe-mt`), from a fixed path.
 
 mod models;
+mod session;
 mod settings;
 
 use std::collections::HashMap;
@@ -29,21 +30,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 use crate::models::ModelState;
+use crate::session::{Phase, PhaseNotice, SessionMachine};
 use crate::settings::{LogicalRect, OverlaySettings, Settings};
 
 const EVT_PIPELINE: &str = "kikoe://pipeline";
 const EVT_APP: &str = "kikoe://app";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Phase {
-    Idle,
-    Loading,
-    WaitingPermission,
-    Running,
-    Stopping,
-    Error,
-}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -57,17 +48,8 @@ pub enum AppEvent {
 
 struct Inner {
     settings: Settings,
-    phase: Phase,
-    detail: Option<String>,
-    /// Monotonic session counter serializing start/stop phase transitions so a
-    /// cancelled start thread can never publish `Loading`/`Running` after `stop()`.
-    session_id: u64,
-    /// True while a `kikoe-start` worker thread is active (prevents overlapping loads).
-    starting: bool,
-    /// True while a background `handle.stop()` thread is draining a pipeline.
-    stop_pending: bool,
+    session: SessionMachine,
     pipeline: Option<PipelineHandle>,
-    start_cancel: Option<Arc<AtomicBool>>,
     downloads: HashMap<String, Arc<AtomicBool>>,
     verifying: HashMap<String, Arc<AtomicBool>>,
     bounds_save_pending: Arc<AtomicBool>,
@@ -82,15 +64,17 @@ fn emit_app(app: &AppHandle, e: AppEvent) {
     let _ = app.emit(EVT_APP, e);
 }
 
+fn emit_phase(app: &AppHandle, (phase, detail): PhaseNotice) {
+    emit_app(app, AppEvent::Phase { phase, detail });
+}
+
 fn set_phase_for_session(app: &AppHandle, sid: u64, phase: Phase, detail: Option<String>) -> bool {
     let st = app.state::<AppState>();
     let mut g = st.inner.lock().unwrap();
-    if g.session_id != sid {
+    let Some(ev) = g.session.set_phase_for_session(sid, phase, detail) else {
         return false;
-    }
-    g.phase = phase;
-    g.detail = detail.clone();
-    emit_app(app, AppEvent::Phase { phase, detail });
+    };
+    emit_phase(app, ev);
     true
 }
 
@@ -127,8 +111,8 @@ fn get_snapshot(state: State<'_, AppState>) -> Snapshot {
     let (lang, epoch) = state.lang.current();
     Snapshot {
         version: env!("CARGO_PKG_VERSION"),
-        phase: g.phase,
-        detail: g.detail.clone(),
+        phase: g.session.phase(),
+        detail: g.session.detail().map(str::to_string),
         settings: g.settings.clone(),
         models: models::inventory(&g.settings),
         lang,
@@ -202,7 +186,9 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, patch: SettingsPa
         }
         if let Some(o) = patch.overlay {
             g.settings.overlay.visible = o.visible;
-            g.settings.overlay.opacity = o.opacity.clamp(0.0, 1.0);
+            if o.opacity.is_finite() {
+                g.settings.overlay.opacity = o.opacity.clamp(0.0, 1.0);
+            }
             g.settings.overlay.font_size = o.font_size.clamp(14, 72);
             g.settings.overlay.click_through = o.click_through;
             if let Some(w) = app.get_webview_window("overlay") {
@@ -347,10 +333,10 @@ fn record_overlay_bounds(window: &tauri::Window) {
 
 #[tauri::command]
 fn subtitle_rendered(state: State<'_, AppState>, seg_id: u64, lang: String) {
-    if let Some(l) = TargetLanguage::parse(&lang) {
-        if let Some(p) = state.inner.lock().unwrap().pipeline.as_ref() {
-            p.record_ui_ack(seg_id, l);
-        }
+    if let Some(l) = TargetLanguage::parse(&lang)
+        && let Some(p) = state.inner.lock().unwrap().pipeline.as_ref()
+    {
+        p.record_ui_ack(seg_id, l);
     }
 }
 
@@ -465,20 +451,13 @@ fn start_verification(app: AppHandle, state: &AppState, spec: &'static kikoe_cor
 // ------------------------------------------------------------------ session
 
 fn start_inner(app: AppHandle) -> Result<(), String> {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let sid = {
+    let (sid, cancel) = {
         let state = app.state::<AppState>();
         let mut g = state.inner.lock().unwrap();
-        if g.starting || g.stop_pending || g.pipeline.is_some() || matches!(g.phase, Phase::Loading | Phase::Stopping) {
-            return Err("already running".into());
-        }
-        g.session_id += 1;
-        g.starting = true;
-        g.phase = Phase::Loading;
-        g.detail = None;
-        g.start_cancel = Some(cancel.clone());
-        emit_app(&app, AppEvent::Phase { phase: Phase::Loading, detail: None });
-        g.session_id
+        let has_pipeline = g.pipeline.is_some();
+        let (sid, cancel, ev) = g.session.begin_start(has_pipeline).map_err(str::to_string)?;
+        emit_phase(&app, ev);
+        (sid, cancel)
     };
     let app_for_thread = app.clone();
     let cancel_for_thread = cancel.clone();
@@ -487,32 +466,21 @@ fn start_inner(app: AppHandle) -> Result<(), String> {
         {
             let st = app_for_thread.state::<AppState>();
             let mut g = st.inner.lock().unwrap();
-            g.starting = false;
-            if g.start_cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel_for_thread)) {
-                g.start_cancel = None;
-            }
-            if g.phase == Phase::Stopping && !g.stop_pending && g.pipeline.is_none() {
-                g.phase = Phase::Idle;
-                g.detail = None;
-                emit_app(&app_for_thread, AppEvent::Phase { phase: Phase::Idle, detail: None });
+            let has_pipeline = g.pipeline.is_some();
+            if let Some(ev) = g.session.finish_start_thread(&cancel_for_thread, has_pipeline) {
+                emit_phase(&app_for_thread, ev);
             }
         }
-        if let Err((phase, msg)) = res {
-            if !cancel_for_thread.load(Ordering::Acquire) {
-                set_phase_for_session(&app_for_thread, sid, phase, Some(msg));
-            }
+        if let Err((phase, msg)) = res
+            && !cancel_for_thread.load(Ordering::Acquire)
+        {
+            set_phase_for_session(&app_for_thread, sid, phase, Some(msg));
         }
     }) {
         let state = app.state::<AppState>();
         let mut g = state.inner.lock().unwrap();
-        g.starting = false;
-        if g.start_cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {
-            g.start_cancel = None;
-        }
-        if g.session_id == sid {
-            g.phase = Phase::Idle;
-            g.detail = None;
-            emit_app(&app, AppEvent::Phase { phase: Phase::Idle, detail: None });
+        if let Some(ev) = g.session.rollback_spawn_failed(sid, &cancel) {
+            emit_phase(&app, ev);
         }
         return Err(e.to_string());
     }
@@ -629,14 +597,12 @@ fn start_session(app: &AppHandle, sid: u64, cancel: &AtomicBool) -> Result<(), (
     let detail = Some(format!("Listening to {label}"));
     let aborted = {
         let mut g = st.inner.lock().unwrap();
-        if cancel.load(Ordering::Acquire) || g.session_id != sid {
-            Some(handle)
-        } else {
+        if let Some(ev) = g.session.commit_running(sid, cancel, detail) {
             g.pipeline = Some(handle);
-            g.phase = Phase::Running;
-            g.detail = detail.clone();
-            emit_app(app, AppEvent::Phase { phase: Phase::Running, detail });
+            emit_phase(app, ev);
             None
+        } else {
+            Some(handle)
         }
     };
     if let Some(h) = aborted {
@@ -650,22 +616,11 @@ fn stop_inner(app: AppHandle) -> Result<(), String> {
     let (handle, stop_sid) = {
         let state = app.state::<AppState>();
         let mut g = state.inner.lock().unwrap();
-        if g.phase == Phase::Stopping || (g.stop_pending && g.pipeline.is_none()) {
-            return Ok(());
-        }
-        g.session_id += 1;
-        let sid = g.session_id;
-        if let Some(c) = g.start_cancel.take() {
-            c.store(true, Ordering::Release);
-        }
         let h = g.pipeline.take();
-        if h.is_some() {
-            g.stop_pending = true;
-        }
-        let next_phase = if h.is_some() || g.starting || g.stop_pending { Phase::Stopping } else { Phase::Idle };
-        g.phase = next_phase;
-        g.detail = None;
-        emit_app(&app, AppEvent::Phase { phase: next_phase, detail: None });
+        let Some((sid, ev)) = g.session.begin_stop(h.is_some()) else {
+            return Ok(());
+        };
+        emit_phase(&app, ev);
         (h, sid)
     };
     let Some(handle) = handle else {
@@ -676,11 +631,9 @@ fn stop_inner(app: AppHandle) -> Result<(), String> {
         let detail = Some(format!("Stopped in {:.0} ms", report.stop_ms));
         let st = app.state::<AppState>();
         let mut g = st.inner.lock().unwrap();
-        g.stop_pending = false;
-        if g.session_id == stop_sid && !g.starting && g.pipeline.is_none() {
-            g.phase = Phase::Idle;
-            g.detail = detail.clone();
-            emit_app(&app, AppEvent::Phase { phase: Phase::Idle, detail });
+        let has_pipeline = g.pipeline.is_some();
+        if let Some(ev) = g.session.finish_stop_thread(stop_sid, has_pipeline, detail) {
+            emit_phase(&app, ev);
         }
     });
     Ok(())
@@ -695,10 +648,7 @@ fn stop_blocking(app: &AppHandle) {
     let handle = {
         let st = app.state::<AppState>();
         let mut g = st.inner.lock().unwrap();
-        g.session_id += 1;
-        if let Some(c) = g.start_cancel.take() {
-            c.store(true, Ordering::Release);
-        }
+        g.session.begin_stop_blocking();
         let _ = g.settings.save();
         g.pipeline.take()
     };
@@ -712,10 +662,10 @@ fn verify_present_models(app: &AppHandle) {
     let st = app.state::<AppState>();
     let settings = st.inner.lock().unwrap().settings.clone();
     for m in models::inventory(&settings) {
-        if m.status == "needs_verification" {
-            if let (Ok(spec), Some(p)) = (models::spec_for(m.id), m.path.clone()) {
-                start_verification(app.clone(), &st, spec, PathBuf::from(p));
-            }
+        if m.status == "needs_verification"
+            && let (Ok(spec), Some(p)) = (models::spec_for(m.id), m.path.clone())
+        {
+            start_verification(app.clone(), &st, spec, PathBuf::from(p));
         }
     }
 }
@@ -773,7 +723,7 @@ fn setup_tray(app: &AppHandle) {
                 let running = {
                     let st = app.state::<AppState>();
                     let g = st.inner.lock().unwrap();
-                    g.pipeline.is_some() || matches!(g.phase, Phase::Loading | Phase::Running)
+                    g.session.is_active_or_loading(g.pipeline.is_some())
                 };
                 if running {
                     let _ = stop_inner(app.clone());
@@ -838,13 +788,8 @@ pub fn run() {
         .manage(AppState {
             inner: Mutex::new(Inner {
                 settings,
-                phase: Phase::Idle,
-                detail: None,
-                session_id: 0,
-                starting: false,
-                stop_pending: false,
+                session: SessionMachine::new(),
                 pipeline: None,
-                start_cancel: None,
                 downloads: HashMap::new(),
                 verifying: HashMap::new(),
                 bounds_save_pending: Arc::new(AtomicBool::new(false)),

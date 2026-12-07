@@ -5,6 +5,10 @@ import {
   ackAfterPaint, api, isTauriRuntime, LANG_LABEL, onApp, onPipeline,
   type Lang, type Settings,
 } from "./api";
+import {
+  initialOverlayState, reduceOverlayEvent, visibleTranslation,
+  type OverlayState,
+} from "./overlayState";
 import "./overlay.css";
 
 // Two-line subtitle: Japanese line and translation always strictly paired by
@@ -16,13 +20,11 @@ const FADE_AFTER_MS = 7000;
 function Overlay() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [lang, setLang] = useState<Lang>("en");
-  const [ja, setJa] = useState<{ seg: number; text: string } | null>(null);
-  const [tr, setTr] = useState<{ seg: number; text: string; lang: Lang } | null>(null);
+  const [sub, setSub] = useState<OverlayState>(initialOverlayState);
   const [faded, setFaded] = useState(false);
   const langRef = useRef<Lang>("en");
   const showJaRef = useRef(true);
-  const jaSegRef = useRef(0);
-  const shownSeg = useRef(0);
+  const subRef = useRef<OverlayState>(initialOverlayState());
   const fadeTimer = useRef<number | undefined>(undefined);
 
   const touch = () => {
@@ -47,39 +49,13 @@ function Overlay() {
         if (e.kind === "language") { setLang(e.lang); langRef.current = e.lang; }
       }),
       onPipeline((e) => {
-        if (e.kind === "transcript") {
-          if (e.seg_id >= jaSegRef.current) {
-            jaSegRef.current = e.seg_id;
-            setJa({ seg: e.seg_id, text: e.ja });
-            touch();
-          }
+        const step = reduceOverlayEvent(subRef.current, e, langRef.current, showJaRef.current);
+        if (step.state !== subRef.current) {
+          subRef.current = step.state;
+          setSub(step.state);
         }
-        if (e.kind === "translation") {
-          if (e.lang !== langRef.current || e.seg_id < shownSeg.current) return;
-          shownSeg.current = e.seg_id;
-          if (e.seg_id >= jaSegRef.current) {
-            jaSegRef.current = e.seg_id;
-            setJa({ seg: e.seg_id, text: e.ja });
-          }
-          setTr({ seg: e.seg_id, text: e.text, lang: e.lang });
-          touch();
-          if (!showJaRef.current || e.seg_id === jaSegRef.current) {
-            ackAfterPaint(e.seg_id, e.lang);
-          }
-        }
-        if (e.kind === "translation_skipped") {
-          if (e.lang !== langRef.current) return;
-          // Advance the high-water mark so an older in-flight translation cannot
-          // later overwrite or appear under this skipped segment's Japanese line.
-          if (e.seg_id >= shownSeg.current) {
-            shownSeg.current = e.seg_id;
-            setTr(null);
-            touch();
-          }
-        }
-        if (e.kind === "state" && e.state === "stopped") {
-          setJa(null); setTr(null); jaSegRef.current = 0; shownSeg.current = 0;
-        }
+        if (step.touch) touch();
+        if (step.ack) ackAfterPaint(step.ack.seg, step.ack.lang);
       }),
     ];
     return () => {
@@ -90,8 +66,9 @@ function Overlay() {
 
   if (!settings) return null;
   const o = settings.overlay;
+  const { ja } = sub;
   // When Japanese is visible, never show a translation from a different segment.
-  const activeTr = tr !== null && (!settings.show_japanese || ja === null || tr.seg === ja.seg) ? tr : null;
+  const activeTr = visibleTranslation(sub, settings.show_japanese);
   const stale = activeTr !== null && activeTr.lang !== lang;
   const win = isTauriRuntime() ? getCurrentWindow() : null;
 

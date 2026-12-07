@@ -289,10 +289,10 @@ impl TranslationEngine for WorkerTranslator {
             let _ = self.send(&WorkerRequest::Shutdown);
             let t0 = Instant::now();
             while t0.elapsed() < Duration::from_millis(300) {
-                if let Some(p) = self.proc.as_mut() {
-                    if matches!(p.child.try_wait(), Ok(Some(_))) {
-                        break;
-                    }
+                if let Some(p) = self.proc.as_mut()
+                    && matches!(p.child.try_wait(), Ok(Some(_)))
+                {
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }

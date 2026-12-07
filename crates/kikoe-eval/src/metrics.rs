@@ -221,16 +221,35 @@ pub fn align(events: &[PipelineEvent], truth: &[Item], offset_ms: i64) -> Analys
             an.unmatched_segments.push((*id, ja.clone()));
         }
     }
-    // stale-language check: any translation whose epoch is older than the latest
-    // epoch seen at an earlier publication is a stale publish.
-    let mut pubs: Vec<(u64, u64)> = translations.values().flatten().map(|(_, _, p, e)| (*p, *e)).collect();
-    pubs.sort();
-    let mut max_epoch = 0;
-    for (_, e) in pubs {
-        if e < max_epoch {
-            an.stale_language_after_switch += 1;
+    // Strict stale-language check in chronological emission order:
+    // 1. After any `LANGUAGE_SWITCH <lang> [<epoch>]`, every published translation
+    //    is compared directly against the active language (and epoch if logged),
+    //    catching stale publications even before the first line in the new language.
+    // 2. Also flag any out-of-order epoch regression across publications.
+    let mut active_lang: Option<TargetLanguage> = None;
+    let mut active_epoch: Option<u64> = None;
+    let mut max_epoch = 0u64;
+    for e in events {
+        match e {
+            PipelineEvent::State { detail: Some(d), .. } if d.starts_with("LANGUAGE_SWITCH ") => {
+                let mut parts = d.split_whitespace();
+                let _ = parts.next();
+                if let Some(l) = parts.next().and_then(TargetLanguage::parse) {
+                    active_lang = Some(l);
+                }
+                active_epoch = parts.next().and_then(|v| v.parse::<u64>().ok());
+            }
+            PipelineEvent::Translation { lang, epoch, .. } => {
+                let wrong_active_lang = active_lang.is_some_and(|al| *lang != al);
+                let older_than_switch = active_epoch.is_some_and(|ae| *epoch < ae);
+                let older_than_seen = *epoch < max_epoch;
+                if wrong_active_lang || older_than_switch || older_than_seen {
+                    an.stale_language_after_switch += 1;
+                }
+                max_epoch = max_epoch.max(*epoch);
+            }
+            _ => {}
         }
-        max_epoch = max_epoch.max(e);
     }
     an.corpus_cer = edits as f64 / ref_len.max(1) as f64;
     let mean = |v: Option<&Vec<f64>>| v.filter(|v| !v.is_empty()).map(|v| v.iter().sum::<f64>() / v.len() as f64);
@@ -353,9 +372,11 @@ mod tests {
 
     #[test]
     fn latency_labels_are_chosen_per_metric() {
-        let mut an = Analysis::default();
-        an.latency_start_en = summarize(vec![1000.0]);
-        an.latency_end_en = summarize(vec![500.0]);
+        let an = Analysis {
+            latency_start_en: summarize(vec![1000.0]),
+            latency_end_en: summarize(vec![500.0]),
+            ..Default::default()
+        };
         let mut st = PipelineStats::default();
         st.latency.es.speech_start_to_subtitle_ms = summarize(vec![1200.0]);
         st.latency.es.speech_end_to_subtitle_ms = summarize(vec![900.0]);
@@ -365,5 +386,52 @@ mod tests {
         assert!(md.contains("speech end -> subtitle (truth) (en): n=1"));
         assert!(md.contains("speech start -> published (pipeline, no UI) (es): n=1"));
         assert!(md.contains("speech end -> published (pipeline, no UI) (es): n=1"));
+    }
+
+    #[test]
+    fn stale_language_detected_immediately_after_switch_before_new_line() {
+        use kikoe_core::metrics::SegmentTiming;
+        use kikoe_core::pipeline::{MtInfo, PipelineState};
+
+        let tr = |seg_id, lang, epoch| PipelineEvent::Translation {
+            seg_id,
+            lang,
+            epoch,
+            ja: "テスト".into(),
+            text: "test".into(),
+            timing: SegmentTiming::default(),
+            mt: MtInfo {
+                prompt_tokens: 0,
+                cached_tokens: 0,
+                generated_tokens: 0,
+                prompt_ms: 0.0,
+                generate_ms: 0.0,
+                context_lines: 0,
+                attempts: 1,
+            },
+        };
+        let sw = |detail: &str| PipelineEvent::State {
+            state: PipelineState::Processing,
+            detail: Some(detail.into()),
+        };
+
+        // Old-language (EN, epoch 1) emitted AFTER switching to ES (epoch 2),
+        // BEFORE any ES translation has been published: MUST count as stale.
+        let events = vec![
+            tr(1, TargetLanguage::En, 1),
+            sw("LANGUAGE_SWITCH es 2"),
+            tr(2, TargetLanguage::En, 1),
+            tr(3, TargetLanguage::Es, 2),
+        ];
+        let an = align(&events, &[], 0);
+        assert_eq!(an.stale_language_after_switch, 1);
+
+        // Clean switch with no stale publications counts 0.
+        let clean = vec![
+            tr(1, TargetLanguage::En, 1),
+            sw("LANGUAGE_SWITCH es 2"),
+            tr(2, TargetLanguage::Es, 2),
+        ];
+        assert_eq!(align(&clean, &[], 0).stale_language_after_switch, 0);
     }
 }

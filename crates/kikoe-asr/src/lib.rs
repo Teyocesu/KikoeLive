@@ -137,11 +137,11 @@ impl AsrEngine for WhisperAsr {
                 text.push_str(&t);
             }
             for k in 0..seg.n_tokens() {
-                if let Some(tok) = seg.get_token(k) {
-                    if tok.token_id() < self.eot {
-                        probs_sum += tok.token_probability();
-                        probs_n += 1;
-                    }
+                if let Some(tok) = seg.get_token(k)
+                    && tok.token_id() < self.eot
+                {
+                    probs_sum += tok.token_probability();
+                    probs_n += 1;
                 }
             }
         }

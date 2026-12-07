@@ -222,9 +222,9 @@ impl Segmenter {
         let hi = n.saturating_sub(ms_to_frames(500)).max(lo + 1).min(n);
         let mut best = lo;
         let mut best_score = f32::MAX;
-        for i in lo..hi {
+        for (i, frame) in self.active.iter().enumerate().take(hi).skip(lo) {
             // prefer low probability, break ties with low energy
-            let score = self.active[i].prob + rms(&self.active[i].samples) * 0.5;
+            let score = frame.prob + rms(&frame.samples) * 0.5;
             if score < best_score {
                 best_score = score;
                 best = i;
