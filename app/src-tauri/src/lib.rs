@@ -210,6 +210,37 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, patch: SettingsPa
     Ok(settings)
 }
 
+#[tauri::command]
+fn export_glossary(state: State<'_, AppState>, path: String) -> Result<usize, String> {
+    let entries = state.inner.lock().unwrap().settings.glossary.clone();
+    let p = PathBuf::from(path.trim().trim_matches('"'));
+    settings::save_glossary_file(&p, &entries)
+}
+
+#[tauri::command]
+fn import_glossary(app: AppHandle, state: State<'_, AppState>, path: String, merge: bool) -> Result<Settings, String> {
+    let p = PathBuf::from(path.trim().trim_matches('"'));
+    let incoming = settings::load_glossary_file(&p)?;
+    let settings = {
+        let mut g = state.inner.lock().unwrap();
+        let combined = if merge {
+            let mut v = g.settings.glossary.clone();
+            v.extend(incoming);
+            sanitize_glossary(&v)
+        } else {
+            incoming
+        };
+        g.settings.glossary = combined.clone();
+        if let Some(pipe) = g.pipeline.as_ref() {
+            pipe.set_glossary(combined);
+        }
+        g.settings.save()?;
+        g.settings.clone()
+    };
+    emit_app(&app, AppEvent::Settings { settings: settings.clone() });
+    Ok(settings)
+}
+
 fn reset_overlay_inner(app: &AppHandle) -> Result<(), String> {
     let w = app.get_webview_window("overlay").ok_or("overlay window missing")?;
     let state = app.state::<AppState>();
@@ -801,6 +832,8 @@ pub fn run() {
             list_sources,
             set_language,
             update_settings,
+            export_glossary,
+            import_glossary,
             reset_overlay_position,
             subtitle_rendered,
             download_model,

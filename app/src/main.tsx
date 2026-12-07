@@ -1,6 +1,6 @@
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   api, formatBytes, LANG_LABEL, onApp, onPipeline,
   type AppEvent, type GlossaryScope, type Lang, type ModelState, type Phase, type PipelineEvent, type PipelineState,
@@ -172,6 +172,36 @@ function App() {
   const removeGlossary = async (source: string, scope: GlossaryScope) => {
     if (!settings) return;
     await patch({ glossary: removeGlossaryEntry(settings.glossary, source, scope) });
+  };
+  const exportGlossaryFile = async () => {
+    if (!settings || settings.glossary.length === 0) return;
+    const dest = await save({
+      title: "Export glossary profile",
+      defaultPath: "kikoelive-glossary.json",
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (typeof dest === "string") {
+      try {
+        await api.exportGlossary(dest);
+      } catch (e) {
+        setNotice(String(e));
+      }
+    }
+  };
+  const importGlossaryFile = async () => {
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      title: "Import glossary JSON (merges with current list)",
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (typeof picked === "string") {
+      try {
+        setSettings(await api.importGlossary(picked, true));
+      } catch (e) {
+        setNotice(String(e));
+      }
+    }
   };
   const useExisting = async (m: ModelState) => {
     const picked = await open({
@@ -563,6 +593,22 @@ function App() {
                 Add
               </button>
             </form>
+            <div className="gloss-io">
+              <span className="dim-text">{settings.glossary.length} / 40 terms</span>
+              <div className="gloss-io-btns">
+                <button type="button" className="text-btn" onClick={() => void importGlossaryFile()}>
+                  Import…
+                </button>
+                <button
+                  type="button"
+                  className="text-btn"
+                  disabled={settings.glossary.length === 0}
+                  onClick={() => void exportGlossaryFile()}
+                >
+                  Export…
+                </button>
+              </div>
+            </div>
             {settings.glossary.length === 0 ? (
               <p className="dim-text gloss-empty">
                 Add creator names (Both) or language-specific terms (EN / ES) — applies live.

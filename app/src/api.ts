@@ -120,6 +120,14 @@ export const api = {
     const p = getPreview();
     return p ? (await p).devPreviewApi.updateSettings(patch) : invoke<Settings>("update_settings", { patch });
   },
+  exportGlossary: async (path: string): Promise<number> => {
+    const p = getPreview();
+    return p ? 0 : invoke<number>("export_glossary", { path });
+  },
+  importGlossary: async (path: string, merge = true): Promise<Settings> => {
+    const p = getPreview();
+    return p ? (await p).devPreviewApi.updateSettings({}) : invoke<Settings>("import_glossary", { path, merge });
+  },
   resetOverlay: async (): Promise<void> => {
     const p = getPreview();
     return p ? (await p).devPreviewApi.resetOverlay() : invoke<void>("reset_overlay_position");
